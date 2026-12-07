@@ -2092,7 +2092,7 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
     if let Err(e) = res {
         return Err(windows::core::Error::new(
             e.code(),
-            format!("CheckFeatureSupport(D3D12_OPTIONS12) failed, so enhanced barriers could not be queried: {e}"),
+            &format!("CheckFeatureSupport(D3D12_OPTIONS12) failed, so enhanced barriers could not be queried: {e}"),
         ));
     }
     if !options.EnhancedBarriersSupported.as_bool() {
