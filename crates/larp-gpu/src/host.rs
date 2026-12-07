@@ -14210,18 +14210,28 @@ fn marker_pixel_hash(marker: &str) -> Option<u64> {
 /// and returns the unique pixel program hashes to record for `shader_cache::learn_from_removal`.
 ///
 /// Both legacy (`RESOURCEBARRIER`, op 15) and Enhanced (`BARRIER`, op 45) barriers delimit the
-/// window. When DRED stops directly on a barrier, `to` advances past it (and any consecutive
-/// barriers) so post-barrier work that overlapped ahead of the barrier's retirement is still
-/// reported, and unique pixel programs in that shown window are collected since the barrier
-/// itself carries no marker.
+/// window. When DRED stops directly on a barrier, `before`/`after` span the full consecutive
+/// barrier run before choosing the surrounding boundaries, display starts from `before` (skipping
+/// sibling markerless barriers in the run so long runs cannot exhaust the 12-command cap), and
+/// unique pixel programs in that shown window are collected since the barrier itself carries no
+/// marker.
 fn in_flight_report(
     history: &[D3D12_AUTO_BREADCRUMB_OP],
     markers: &[(u32, String)],
     done: usize,
 ) -> (String, Vec<u64>) {
     let done = done.min(history.len());
-    let from = history[..done].iter().rposition(is_breadcrumb_barrier).map_or(0, |b| b + 1);
     let stopped_on_barrier = history.get(done).is_some_and(is_breadcrumb_barrier);
+    let before = if stopped_on_barrier {
+        let mut prev = done;
+        while prev > 0 && is_breadcrumb_barrier(&history[prev - 1]) {
+            prev -= 1;
+        }
+        prev
+    } else {
+        done
+    };
+    let from = history[..before].iter().rposition(is_breadcrumb_barrier).map_or(0, |b| b + 1);
     let after = if stopped_on_barrier {
         let mut next = done + 1;
         while history.get(next).is_some_and(is_breadcrumb_barrier) {
@@ -14238,12 +14248,15 @@ fn in_flight_report(
     let mut text = format!(", commands {from}..{to} between its barriers:");
     let mut pixels = Vec::new();
     let mut shown = 0;
-    // From just before the command the GPU had not finished: the first
-    // twelve after the barrier named draws long done when a list of 79
-    // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    // From just before the command (or consecutive barrier run) the GPU had not finished:
+    // the first twelve after the barrier named draws long done when a list of 79 mesh draws
+    // stopped at its 45th.
+    for i in from.max(before.saturating_sub(4))..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER
+            || (is_breadcrumb_barrier(&op) && i != done)
+            || shown == 12
+        {
             continue;
         }
         shown += 1;
@@ -14386,6 +14399,55 @@ mod in_flight_tests {
         assert!(text.starts_with(", commands 0..3 between its barriers:"), "{text}");
         assert!(text.contains("3ded230430ee2590"), "{text}");
         assert_eq!(pixels, vec![0x3ded_2304_30ee_2590]);
+    }
+
+    #[test]
+    fn consecutive_trailing_barriers_preserve_preceding_draw() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 0
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED,   // 1
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,         // 2
+            D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER, // 3: second consecutive trailing barrier
+        ];
+        let markers = vec![(0, "draw [vertex 1111111111111111, pixel 3ded230430ee2590]".to_owned())];
+
+        for done in [2, 3] {
+            let (text, pixels) = in_flight_report(&history, &markers, done);
+            assert!(text.starts_with(", commands 0..4 between its barriers:"), "done={done}: {text}");
+            assert!(text.contains("command 1 (op 3): draw [vertex 1111111111111111, pixel 3ded230430ee2590]"), "done={done}: {text}");
+            assert_eq!(pixels, vec![0x3ded_2304_30ee_2590], "done={done}");
+        }
+    }
+
+    #[test]
+    fn long_consecutive_barrier_run_keeps_preceding_stopped_and_following_draws() {
+        let mut history = vec![
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,     // 0
+            D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED, // 1: before barrier run
+        ];
+        history.extend(std::iter::repeat_n(D3D12_AUTO_BREADCRUMB_OP_BARRIER, 14)); // 2..16
+        history.push(D3D12_AUTO_BREADCRUMB_OP_SETMARKER); // 16
+        history.push(D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH); // 17: after barrier run
+        history.push(D3D12_AUTO_BREADCRUMB_OP_BARRIER); // 18: next boundary
+        let markers = vec![
+            (0, "draw [vertex 1111111111111111, pixel 3ded230430ee2590]".to_owned()),
+            (16, "mesh [mesh 06a8af4c912176a2, pixel d36148c34da53e8c]".to_owned()),
+        ];
+
+        // Stop on the final barrier of the 14-barrier run: neither before.saturating_sub(4) nor
+        // the 12-command display cap should hide the preceding draw, done itself, or the following draw.
+        let (text, pixels) = in_flight_report(&history, &markers, 15);
+        assert!(text.starts_with(", commands 0..18 between its barriers:"), "{text}");
+        assert!(text.contains("command 1 (op 3): draw [vertex 1111111111111111, pixel 3ded230430ee2590]"), "{text}");
+        assert!(text.contains("command 15 (op 45): no marker"), "{text}");
+        assert!(text.contains("command 17 (op 42): mesh [mesh 06a8af4c912176a2, pixel d36148c34da53e8c]"), "{text}");
+        assert_eq!(pixels, vec![0x3ded_2304_30ee_2590, 0xd361_48c3_4da5_3e8c]);
+
+        // Stopping on a draw immediately after a barrier must not walk backward across the barrier.
+        let (after_text, after_pixels) = in_flight_report(&history, &markers, 17);
+        assert!(after_text.starts_with(", commands 16..18 between its barriers:"), "{after_text}");
+        assert!(!after_text.contains("3ded230430ee2590"), "leaked across barrier: {after_text}");
+        assert_eq!(after_pixels, vec![0xd361_48c3_4da5_3e8c]);
     }
 }
 
