@@ -215,6 +215,43 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
+/// Where ReVictory's overlay draws a panel of text ([`restyled`]): the
+/// middle (the settings menu), the top left corner (the performance panel)
+/// and the middle of the top (the pipelines' progress).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum At {
+    Middle,
+    Corner,
+    Top,
+}
+
+/// The panels of text shown now, for ReVictory's overlay to draw in its own
+/// look (`crate::rv::larp_panels`).
+pub(crate) fn shown_panels() -> Vec<(At, Panel)> {
+    if !shown() {
+        return Vec::new();
+    }
+    [(Place::Middle, At::Middle), (Place::Corner, At::Corner), (Place::Top, At::Top)]
+        .into_iter()
+        .filter(|(place, _)| SLOTS[*place as usize].shown.load(Ordering::Acquire))
+        .filter_map(|(place, at)| {
+            SLOTS[place as usize]
+                .panel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|(_, panel)| (at, panel.clone()))
+        })
+        .collect()
+}
+
+/// Whether the panel at `place` is drawn by ReVictory's overlay instead
+/// (`crate::rv::larp_panels::on`).
+fn restyled(place: Place) -> bool {
+    crate::rv::larp_panels::on()
+        && SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
 /// pixel of space on either side and below it.
 const CELL_W: u32 = 12;
@@ -651,6 +688,7 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| !super::restyled(place))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)

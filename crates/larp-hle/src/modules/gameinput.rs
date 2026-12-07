@@ -707,6 +707,20 @@ impl Hub {
                     pad.buttons &= !held_by_trainer;
                 }
             }
+            // ReVictory's benchmark runner (`crate::rv::bench`, `LARP_BENCH`):
+            // the buttons and sticks a step holds, over the first pad's.
+            #[cfg(target_arch = "x86_64")]
+            if let Some(bench) = crate::rv::bench::pad_state() {
+                let pad = pads[0].get_or_insert_with(PadState::default);
+                let over = |have: f32, held: f32| if held != 0.0 { held } else { have };
+                pad.buttons |= bench.buttons;
+                pad.left_trigger = over(pad.left_trigger, bench.left_trigger);
+                pad.right_trigger = over(pad.right_trigger, bench.right_trigger);
+                pad.left_x = over(pad.left_x, bench.left_x);
+                pad.left_y = over(pad.left_y, bench.left_y);
+                pad.right_x = over(pad.right_x, bench.right_x);
+                pad.right_y = over(pad.right_y, bench.right_y);
+            }
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
@@ -714,7 +728,14 @@ impl Hub {
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        // While ReVictory's F1 drawer has input, neither F10 menu nor the title sees pads/keys.
+        let (pads, keys) = if larp_gpu::rv::captured() {
+            (pads.map(|p| p.map(|_| PadState::default())), Vec::new())
+        } else {
+            held_at_menu(menu_input(pads, perf_key(keys)))
+        };
+        // ReVictory's F1 drawer's Settings tab: its changes, and the options while open.
+        crate::settings::rv_sync();
         let events = self.state().poll(&self.devices, pads, keys);
         stats::polled();
         self.deliver(events);

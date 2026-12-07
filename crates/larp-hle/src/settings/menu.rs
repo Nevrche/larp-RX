@@ -80,11 +80,11 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
 }
 
 /// Where `pick` stands in an option's picks: the default first.
-fn index(pick: Pick) -> usize {
+pub(super) fn index(pick: Pick) -> usize {
     pick.map_or(0, |i| i + 1)
 }
 
-fn pick(index: usize) -> Pick {
+pub(super) fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
@@ -280,7 +280,7 @@ fn act_on_saves(s: &mut State, act: u32) {
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-fn change(s: &mut State, o: usize, to: Pick) {
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;

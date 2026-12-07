@@ -36,6 +36,7 @@ pub mod mousehook;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+pub mod rv;
 pub mod settings;
 
 pub use host::HostPolicy;

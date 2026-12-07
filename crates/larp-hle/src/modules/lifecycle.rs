@@ -243,6 +243,19 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // ReVictory's F1 drawer (`larp_gpu::rv`): F1, and while it is open the
+    // keyboard and the mouse.
+    if let Some(answer) = larp_gpu::rv::input::message(hwnd as isize, message, wparam, lparam) {
+        if larp_gpu::rv::captured() {
+            if super::gameinput::mnk::mouse_captured() {
+                super::gameinput::mnk::on_focus_lost();
+            }
+            if super::gameinput::mouse::mouse_captured() {
+                super::gameinput::mouse::set_capture(hwnd, false);
+            }
+        }
+        return answer;
+    }
     // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages
     // in place of the built-in mouse and keyboard, which then sees none of them.
     if let Some(answer) = mouse_and_keyboard(hwnd, message, wparam, lparam) {
@@ -358,8 +371,9 @@ pub fn wait_for_previous() {
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    let code = if larp_gpu::rv::panel::restart_asked() { 75 } else { 0 };
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 pub(crate) fn module() -> HleModule {
