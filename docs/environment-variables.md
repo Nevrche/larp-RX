@@ -19,6 +19,26 @@
 
 Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe run`):
 
+### Edition ownership
+
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_EDITION` | `ultimate`, `standard` | `ultimate` | Selects the offline GTA VI add-on entitlement model. Set `standard` to restore the empty owned-add-on list. Restart the process after changing it. |
+
+For example, in PowerShell, `$env:LARP_EDITION = 'standard'` selects Standard
+for subsequent launches from that shell. Remove the variable with
+`Remove-Item Env:LARP_EDITION` to return to the Ultimate default.
+
+Ultimate selection reports the Ultimate Edition Upgrade durable product
+(`9PN4LLBR8RCH`, offer token `Special Edition Content`) through XStore's owned
+product enumeration and durable licensing calls. These identifiers come from
+[Microsoft's product catalog](https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=9PN4LLBR8RCH&market=US&languages=en-us).
+This is local entitlement emulation, not online ownership verification. It is
+restricted to title `7952987A`; it does not grant other add-ons, GTA+, or the
+separate Vintage Vice City pack, change the base-game SKU, or invent an installed
+content package. Story progression and actual content availability remain under
+the game's control.
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|
