@@ -1568,14 +1568,19 @@ pub(crate) fn copy_into_block(
     let texture = &copy.texture;
     // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
     // on the console and may not transition the texture into a copy-source
-    // layout first. Bracket with a layout transition to `COPY_SOURCE` (and
-    // back) when the texture's current layout does not allow copy reads, or
-    // emit a copy-before barrier otherwise so prior GPU writes (and DCC on
-    // AMD) are visible to `CopyTextureRegion`.
-    let bracket = list
-        .layout_now(&copy)
-        .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
-        .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE));
+    // layout first. For title-managed textures (`rest().is_none()`), bracket
+    // with a layout transition to `COPY_SOURCE` (and back) when the texture's
+    // current layout does not allow copy reads, or emit a copy-before barrier
+    // otherwise so prior GPU writes (and DCC on AMD) are visible to
+    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
+    // transitioned by `uses` via `own_use`.
+    let bracket = if copy.rest().is_none() {
+        list.layout_now(&copy)
+            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
+            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+    } else {
+        None
+    };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
@@ -1585,7 +1590,7 @@ pub(crate) fn copy_into_block(
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     if let Some([to_barrier, _]) = bracket {
         crate::barriers::record_textures(&list.list, &[to_barrier]);
-    } else {
+    } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     }
     // SAFETY: an open list; a live texture and our buffer, which the list
