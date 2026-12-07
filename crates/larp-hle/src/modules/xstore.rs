@@ -1,5 +1,5 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active (a full, owned game); add-ons follow the edition test; what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -13,6 +13,8 @@ use super::xgameruntime::{
 };
 use super::xpackage;
 use crate::runtime;
+
+mod edition;
 
 pub const PROVIDER: Guid = Guid::new(
     0x0dd1_12ac,
@@ -48,11 +50,12 @@ pub const NETWORK_ERROR: HRESULT = 0x8924_5301_u32 as i32;
 type This = *const Object;
 type Handle = *const c_void;
 
-/// Contexts and product queries hold nothing (queries are always empty),
+/// Contexts and product queries use immutable process-lifetime data,
 /// so their handles are fixed addresses. A licence handle says whether it
 /// is valid by which address it is.
 static CONTEXT: u8 = 0;
 static QUERY: u8 = 0;
+static ULTIMATE_QUERY: u8 = 1;
 static VALID: u8 = 0;
 static INVALID: u8 = 0;
 fn handle(of: &'static u8) -> Handle {
@@ -64,6 +67,14 @@ static FAILED: u8 = 0;
 static QUERY_CALL: u8 = 0;
 static LICENSE_CALL: u8 = 0;
 static GAME_LICENSE: u8 = 0;
+
+fn entitlement_query(ultimate: bool, kinds: u32) -> Handle {
+    handle(if ultimate && kinds & edition::DURABLE != 0 {
+        &ULTIMATE_QUERY
+    } else {
+        &QUERY
+    })
+}
 
 fn offline(block: *mut AsyncBlock, what: &str) -> HRESULT {
     tracing::debug!(what, "store call: offline");
@@ -89,30 +100,50 @@ extern "system" fn associated_products_async(
     offline(block, "associated products")
 }
 
-/// The user owns no add-ons: an empty query.
+/// Snapshot the selected entitlement and product-kind filter into the handle.
 extern "system" fn entitled_products_async(
     _: This,
     _: Handle,
-    _kinds: u32,
+    kinds: u32,
     _per_page: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    let owned = edition::ultimate() && kinds & edition::DURABLE != 0;
+    let query = entitlement_query(owned, kinds);
+    tracing::info!(
+        kinds,
+        ultimate_upgrade = owned,
+        "store: entitled products queried"
+    );
     xasync::finished_with(
         block,
         (&raw const QUERY_CALL).cast(),
-        Ok(xasync::bytes(handle(&QUERY))),
+        Ok(xasync::bytes(query)),
     )
 }
 extern "system" fn query_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const QUERY_CALL).cast(), out)
 }
-/// Empty, so the callback never runs.
+/// Product and SKU data remain valid for the lifetime of every query.
 extern "system" fn enumerate_products(
     _: This,
-    _: Handle,
-    _: *mut c_void,
-    _: *const c_void,
+    query: Handle,
+    context: *mut c_void,
+    callback: Option<extern "system" fn(*const edition::Product, *mut c_void) -> bool>,
 ) -> HRESULT {
+    if query == handle(&ULTIMATE_QUERY) {
+        let Some(callback) = callback else {
+            return xasync::E_INVALIDARG;
+        };
+        tracing::info!(
+            store_id = edition::ULTIMATE_ID,
+            "store: enumerating Ultimate Upgrade entitlement"
+        );
+        // One product, so callback false and true both end this enumeration.
+        callback(edition::product(), context);
+    } else if query != handle(&QUERY) {
+        return xasync::E_INVALIDARG;
+    }
     S_OK
 }
 extern "system" fn has_more_pages(_: This, _: Handle) -> bool {
@@ -141,18 +172,17 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Only the selected edition's exact durable product is owned.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = edition::owns(&id, edition::ultimate());
+    tracing::info!(store_id = id, owned, "store: durable licence requested");
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +440,50 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "system" fn visit(product: *const edition::Product, context: *mut c_void) -> bool {
+        assert_eq!(product, edition::product() as *const edition::Product);
+        // SAFETY: the test passes a live mutable counter for this synchronous call.
+        unsafe { *context.cast::<u32>() += 1 };
+        false
+    }
+
+    #[test]
+    fn product_filter_and_enumeration_match_selected_edition() {
+        let mut calls = 0u32;
+        let context = (&raw mut calls).cast();
+        let this = std::ptr::null();
+        for (ultimate, kinds, expected) in [
+            (false, 2, 0),
+            (true, 4, 0),
+            (true, 0, 0),
+            (true, 2, 1),
+            (true, 6, 1),
+        ] {
+            calls = 0;
+            assert_eq!(
+                enumerate_products(
+                    this,
+                    entitlement_query(ultimate, kinds),
+                    context,
+                    Some(visit)
+                ),
+                S_OK
+            );
+            assert_eq!(calls, expected);
+        }
+        assert_eq!(
+            enumerate_products(this, handle(&ULTIMATE_QUERY), context, None),
+            xasync::E_INVALIDARG
+        );
+        assert_eq!(
+            enumerate_products(this, std::ptr::null(), context, Some(visit)),
+            xasync::E_INVALIDARG
+        );
+        assert_eq!(calls, 1);
+    }
+}
