@@ -687,24 +687,46 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): in a pixel program, an
-        // index without the non-uniform mark is read as one value for the wave first, ahead of
-        // the clamps below, so the driver makes the handle from a scalar (a tester's
-        // measurements on an RX 6750 XT: the pixel programs drawn with the indirect mesh draws
-        // that faulted; nothing for a constant). Other programs are left as they are: there such
-        // an index is often a lane's own (a compute program's thread), and the first lane's value
-        // gave the other lanes a wrong view (compute 3e28ebd6128bd351 faulted on an RX 6650 XT,
-        // issue #13); marking those non-uniform instead made AMD's shader compiler crash on an
-        // RX 7800 XT while the pipelines were made.
-        // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
-        // hold different indices without the mark) have every non-constant index marked.
-        let nonuniform = nonuniform
-            || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
-        let index = if super::lower::heap_first_lane()
+        self.heap_handle_with(
+            block,
+            index,
+            sampler,
+            nonuniform,
+            props,
+            super::lower::heap_first_lane(),
+            super::lower::in_lane_pairs(),
+            super::lower::heap_nonuniform_here(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn heap_handle_with(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+        in_lane_pairs: bool,
+        force_nonuniform: bool,
+    ) -> V {
+        // On AMD under Windows (`super::lower::heap_first_lane`, RDNA 2/3/4 `amdxc64.dll`): in a
+        // pixel program, an index without the non-uniform mark is read as one value for the wave
+        // first, ahead of the clamps below, so the driver makes the handle from a scalar (nothing
+        // for a constant). Other programs are left as they are: there such an index is often a
+        // lane's own (a compute program's thread), and the first lane's value gave the other lanes
+        // a wrong view (compute 3e28ebd6128bd351 faulted on an RX 6650 XT, issue #13); marking
+        // those non-uniform instead made AMD's shader compiler crash on an RX 7800 XT while the
+        // pipelines were made.
+        // Programs named in `heap_nonuniform_programs` (RDNA 2: compute programs whose lanes hold
+        // different indices without the mark) have every non-constant index marked.
+        let nonuniform = nonuniform || (!matches!(index, V::Const(_)) && force_nonuniform);
+        let index = if first_lane
             && self.pixel
             && !nonuniform
             && !matches!(index, V::Const(_))
-            && !super::lower::in_lane_pairs()
+            && !in_lane_pairs
         {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
@@ -1296,4 +1318,63 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+#[cfg(test)]
+mod heap_handle_tests {
+    use super::{Attr, Shader, flags, recording};
+
+    fn dynamic_index(s: &mut Shader) -> super::V {
+        let zero = s.m.i32(0);
+        s.op(s.entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero])
+    }
+
+    #[test]
+    fn pixel_uniform_dynamic_index_scalarizes_ahead_of_clamp_and_handle() {
+        let mut s = Shader::new(true);
+        let idx = dynamic_index(&mut s);
+        let (_, ops) = recording(|| {
+            s.heap_handle_with(s.entry, idx, true, false, (14, 0), true, false, false);
+        });
+        let wave = ops.iter().position(|o| o == "waveReadLaneFirst.i32").expect("expected waveReadLaneFirst.i32");
+        let clamp = ops.iter().position(|o| o == "binary.i32").expect("expected sampler clamp");
+        let handle = ops.iter().position(|o| o == "createHandleFromHeap").expect("expected createHandleFromHeap");
+        assert!(wave < clamp && clamp < handle, "unexpected op order: {ops:?}");
+        assert_ne!(s.flags & flags::WAVE_OPS, 0);
+        assert_ne!(s.flags & flags::SAMPLER_HEAP, 0);
+    }
+
+    #[test]
+    fn skips_scalarization_for_non_pixel_nonuniform_const_disabled_or_lane_pairs() {
+        // (pixel, nonuniform, is_const, first_lane, in_lane_pairs, force_nonuniform)
+        let cases = [
+            (false, false, false, true, false, false), // compute / non-pixel
+            (true, true, false, true, false, false),   // explicitly non-uniform
+            (true, false, true, true, false, false),   // constant index
+            (true, false, false, false, false, false), // heap_first_lane disabled
+            (true, false, false, true, true, false),   // lane pairs
+            (true, false, false, true, false, true),   // forced non-uniform program
+        ];
+        for (pixel, nonuniform, is_const, first_lane, in_lane_pairs, force_nonuniform) in cases {
+            let mut s = Shader::new(pixel);
+            let idx = if is_const { s.m.i32(7) } else { dynamic_index(&mut s) };
+            let (_, ops) = recording(|| {
+                s.heap_handle_with(
+                    s.entry,
+                    idx,
+                    false,
+                    nonuniform,
+                    (2, 0),
+                    first_lane,
+                    in_lane_pairs,
+                    force_nonuniform,
+                );
+            });
+            assert!(
+                !ops.iter().any(|o| o == "waveReadLaneFirst.i32"),
+                "unexpected waveReadLaneFirst for pixel={pixel} nonuniform={nonuniform} is_const={is_const} first_lane={first_lane} in_lane_pairs={in_lane_pairs} force_nonuniform={force_nonuniform}: {ops:?}"
+            );
+            assert_eq!(s.flags & flags::WAVE_OPS, 0);
+        }
+    }
 }

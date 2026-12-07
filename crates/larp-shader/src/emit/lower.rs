@@ -2110,6 +2110,7 @@ pub fn bvh_fences_enabled() -> bool {
 }
 
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_ON_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD RDNA 2 under Windows: an RX 6000 card by its
 /// PCI device id, or an AMD card the host's table does not know whose driver reports no byte
@@ -2119,25 +2120,64 @@ pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether a heap index that is not marked non-uniform is read as one value for the wave
-/// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
-/// on by default on [`set_host_rdna2`] hosts, else off; `LARP_HEAP_FIRST_LANE=0|1` overrides.
-///
-/// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
-/// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
-/// code (the quad's live lanes, `quad_live`): the card faults inside the view heap's range
-/// although the index is clamped, a page fault outside every resource ("device hung" seconds
-/// into the world). Read as one value it is a scalar there. Found and measured on an
-/// RX 6750 XT by a tester (the pixel programs drawn with the indirect mesh draws that fault).
-/// An index without the non-uniform mark is the same in every lane by D3D12's rules, so this
-/// changes no result where the rules hold.
-pub fn heap_first_lane() -> bool {
-    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+/// Tells the translator whether the host runs under Wine (`ntdll!wine_get_version`), where
+/// vkd3d-proton compiles shaders instead of Windows `amdxc64.dll`.
+pub fn set_host_wine(on: bool) {
+    HOST_ON_WINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Pure decision for [`heap_first_lane`], separated so unit tests do not race on process globals.
+fn resolve_heap_first_lane(env: Option<&str>, is_amd: bool, on_wine: bool) -> bool {
+    match env.map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => {
-            HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
-                && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+        _ => is_amd && !on_wine,
+    }
+}
+
+/// Whether a pixel-shader heap index that is not marked non-uniform is read as one value for the
+/// wave (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
+/// on by default on Windows AMD hosts ([`set_host_amd`] and not [`set_host_wine`]), off on
+/// NVIDIA and Wine/vkd3d-proton; `LARP_HEAP_FIRST_LANE=0|1` overrides.
+///
+/// Why: AMD's Windows driver (`amdxc64.dll`, RDNA 2, RDNA 3, and RDNA 4) can miscompile
+/// `createHandleFromHeap(..., nonuniform=false)` when given a non-scalar VGPR index loaded from a
+/// descriptor table inside a pixel program's divergent/live-quad control flow (`quad_live`),
+/// causing `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) page faults past the view heap even though the
+/// index is clamped. Scalarizing uniform indices via `WaveReadLaneFirst` in pixel shaders only
+/// fixes the faults across RDNA 2/3/4 without touching compute shaders. An index without the
+/// non-uniform mark is the same in every lane by D3D12's rules, so this changes no result where
+/// the rules hold.
+pub fn heap_first_lane() -> bool {
+    let env = std::env::var("LARP_HEAP_FIRST_LANE").ok();
+    resolve_heap_first_lane(
+        env.as_deref(),
+        HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+        HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+mod heap_first_lane_tests {
+    use super::resolve_heap_first_lane as resolve;
+
+    #[test]
+    fn defaults_on_windows_amd_only() {
+        for unset in [None, Some(""), Some("  "), Some("default"), Some("junk")] {
+            assert!(resolve(unset, true, false), "Windows AMD should default on for {unset:?}");
+            assert!(!resolve(unset, true, true), "Wine AMD should default off for {unset:?}");
+            assert!(!resolve(unset, false, false), "Windows non-AMD should default off for {unset:?}");
+            assert!(!resolve(unset, false, true), "Wine non-AMD should default off for {unset:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_env_overrides_host_default() {
+        for (amd, wine) in [(true, false), (true, true), (false, false), (false, true)] {
+            assert!(resolve(Some("1"), amd, wine), "1 forces on for amd={amd} wine={wine}");
+            assert!(resolve(Some(" 1 "), amd, wine), "trimmed 1 forces on for amd={amd} wine={wine}");
+            assert!(!resolve(Some("0"), amd, wine), "0 forces off for amd={amd} wine={wine}");
+            assert!(!resolve(Some(" 0 "), amd, wine), "trimmed 0 forces off for amd={amd} wine={wine}");
         }
     }
 }

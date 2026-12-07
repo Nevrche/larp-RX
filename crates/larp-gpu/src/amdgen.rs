@@ -1,9 +1,10 @@
 //! The generation of an AMD card, by its PCI device id rather than by what its driver offers.
 //!
-//! The RX 6000 workarounds (`LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`) used to follow a
-//! driver property alone: an AMD card whose driver offers no byte offset views
-//! (`D3D12_OPTIONS22`) was taken for an RX 6000 card. An RX 9070 XT with the March 2026 driver
-//! (Adrenalin 26.3.1, 32.0.23033.1002) offers none either, so it got the RX 6000 workarounds
+//! The RX 6000 workarounds (`LARP_HEAP_NONUNIFORM`; and previously `LARP_HEAP_FIRST_LANE`, now
+//! enabled on all Windows AMD GPUs) used to follow a driver property alone: an AMD card whose
+//! driver offers no byte offset views (`D3D12_OPTIONS22`) was taken for an RX 6000 card. An RX
+//! 9070 XT with the March 2026 driver (Adrenalin 26.3.1, 32.0.23033.1002) offers none either, so
+//! it got the RX 6000 workarounds
 //! (larp-amd #80). The card's device id says the generation whatever the driver: the id ranges
 //! below are AMD's discrete Navi chips. An id outside them (an integrated GPU, a card this table
 //! does not know) keeps the driver rule.

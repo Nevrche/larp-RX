@@ -1923,7 +1923,9 @@ fn create() -> windows::core::Result<Host> {
         // atomic UAV fences, `larp_shader::emit::bvh_fences_enabled`); NVIDIA unaffected.
         let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
+        let wine = on_wine();
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_wine(wine);
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
@@ -1950,13 +1952,14 @@ fn create() -> windows::core::Result<Host> {
                 driver = %driver,
                 byte_offset_views,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                on_wine = wine,
                 rdna2,
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
                 heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
                     .iter()
                     .map(|h| format!("{h:016x}"))
                     .collect::<Vec<_>>(),
-                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); RX 6000 workarounds (rdna2: an RDNA 2 card by its device id, a card the table does not know by no byte offset views): heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE)"
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); pixel heap indices read as one value for the wave on Windows AMD (LARP_HEAP_FIRST_LANE); RX 6000 workarounds (rdna2: an RDNA 2 card by its device id, a card the table does not know by no byte offset views): LARP_HEAP_NONUNIFORM"
             );
             if crate::amdgen::driver_too_old(generation, byte_offset_views) {
                 tracing::warn!(
