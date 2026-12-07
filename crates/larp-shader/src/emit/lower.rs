@@ -15089,22 +15089,18 @@ impl<'a> Lower<'a> {
     /// names the same values on both edges; the control flow is reducible.) An edge the
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
     fn live_edges(&self) -> HashSet<(Value, usize)> {
-        const MAX_KNOWN: usize = 4;
         let (p, st) = (self.x.p, self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
-        let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
+        let mut seen = HashMap::<Value, SeenConditions>::new();
         while let Some((v, known)) = work.pop() {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
-            let done = seen.entry(v).or_default();
-            // Known of fewer lanes than before: nothing new is live.
-            if done.iter().any(|d| d.iter().all(|c| known.contains(c))) {
+            if !seen.entry(v).or_default().visit(&known) {
                 continue;
             }
-            done.push(known.clone());
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
                     continue;
@@ -15548,6 +15544,121 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
                 && !data.is_some_and(|d| operand_has_reg(d, r))
         }),
         _ => false,
+    }
+}
+
+const MAX_KNOWN: usize = 4;
+type Fact = (Bool, bool);
+
+/// Conditions already explored at a join. An earlier subset covers every
+/// assignment covered by the new condition. Keep the usual short list cheap;
+/// for heavily revisited joins, query the at most 16 subsets of the new key.
+#[derive(Default)]
+struct SeenConditions {
+    short: Vec<Vec<Fact>>,
+    indexed: Option<HashSet<Vec<Fact>>>,
+    sizes: u8,
+}
+
+impl SeenConditions {
+    fn canonical(facts: &[Fact], sorted: &mut [Fact; MAX_KNOWN]) -> usize {
+        sorted[..facts.len()].copy_from_slice(facts);
+        sorted[..facts.len()].sort_unstable();
+        let mut len = 0;
+        for i in 0..facts.len() {
+            if len == 0 || sorted[len - 1] != sorted[i] {
+                sorted[len] = sorted[i];
+                len += 1;
+            }
+        }
+        len
+    }
+
+    fn visit(&mut self, known: &[Fact]) -> bool {
+        if self.indexed.is_none() {
+            if self.short.iter().any(|d| d.iter().all(|c| known.contains(c))) {
+                return false;
+            }
+            if self.short.len() < 12 {
+                self.short.push(known.to_vec());
+                return true;
+            }
+            let mut index = HashSet::new();
+            for mut key in std::mem::take(&mut self.short) {
+                key.sort_unstable();
+                key.dedup();
+                self.sizes |= 1 << key.len();
+                index.insert(key);
+            }
+            self.indexed = Some(index);
+        }
+        let index = self.indexed.as_mut().expect("promoted");
+        let mut sorted = [(Bool::FALSE, false); MAX_KNOWN];
+        let len = Self::canonical(known, &mut sorted);
+        let full = (1u8 << len) - 1;
+        if self.sizes & (1 << len) != 0 && index.contains(&sorted[..len]) {
+            return false;
+        }
+        if self.sizes & full != 0 {
+            let mut subset = sorted;
+            for bits in 0..full {
+                let n = bits.count_ones() as usize;
+                if self.sizes & (1 << n) == 0 {
+                    continue;
+                }
+                let mut at = 0;
+                for (i, &fact) in sorted[..len].iter().enumerate() {
+                    if bits & (1 << i) != 0 {
+                        subset[at] = fact;
+                        at += 1;
+                    }
+                }
+                if index.contains(&subset[..n]) {
+                    return false;
+                }
+            }
+        }
+        self.sizes |= 1 << len;
+        index.insert(sorted[..len].to_vec());
+        true
+    }
+}
+
+#[cfg(test)]
+mod seen_conditions_tests {
+    use super::{Bool, Fact, SeenConditions};
+
+    #[test]
+    fn indexed_visits_match_the_subset_scan_with_duplicate_and_reordered_facts() {
+        let facts = [(Bool::FALSE, false), (Bool::FALSE, true), (Bool::TRUE, false), (Bool::TRUE, true)];
+        let mut seen = SeenConditions::default();
+        let mut reference: Vec<Vec<Fact>> = Vec::new();
+        let mut check = |key: &[Fact]| {
+            let new = !reference.iter().any(|old| old.iter().all(|f| key.contains(f)));
+            assert_eq!(seen.visit(key), new, "{key:?}");
+            if new {
+                reference.push(key.to_vec());
+            }
+        };
+        // Descending size forces the index to grow before a smaller key can cover a larger one.
+        for size in (1..=4).rev() {
+            for mask in 1u8..16 {
+                if mask.count_ones() != size {
+                    continue;
+                }
+                let mut key: Vec<_> = (0..4).filter(|i| mask & (1 << i) != 0).map(|i| facts[i]).collect();
+                check(&key);
+                key.reverse();
+                check(&key);
+                while key.len() < 4 {
+                    key.push(key[0]);
+                    check(&key);
+                }
+            }
+        }
+        check(&[]);
+        check(&facts);
+        assert!(seen.indexed.is_some());
     }
 }
 
