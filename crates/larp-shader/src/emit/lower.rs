@@ -106,21 +106,12 @@ enum Stop {
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
+    let analysis = LowerAnalysis::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     loop {
-        // The kills are counted for the attempt that stands, not for each one tried.
-        LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &bad, &ask, &together, &wavewise).run() {
+        match lower_phis(parts, &analysis, &mut bad, &ask, &together, &wavewise) {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
-                    return Err(ShaderError::Unsupported {
-                        offset: 0,
-                        what: "a phi that does not settle",
-                    });
-                }
-            }
             Err(Stop::Ask(sites, held, own)) => {
                 let before = ask.len() + together.len() + wavewise.len();
                 ask.extend(sites);
@@ -134,8 +125,61 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
                 }
             }
             Err(Stop::Fail(e)) => return Err(e),
+            Err(Stop::Retry(..)) => unreachable!("phi retries handled in lower_phis"),
         }
     }
+}
+
+/// A bad phi changes emission starting at the block that defines it. On repeated
+/// retries, keep one prefix just before that block. An earlier definition discards
+/// the snapshot. A change to the branch policy leaves this function entirely.
+fn lower_phis<'a>(
+    parts: &'a Parts<'a>,
+    analysis: &'a LowerAnalysis,
+    bad: &mut HashMap<Value, Why>,
+    ask: &'a HashSet<usize>,
+    together: &'a HashSet<usize>,
+    wavewise: &'a HashSet<usize>,
+) -> Result<Lowered, Stop> {
+    let order = crate::ir::reverse_postorder(&parts.p.blocks);
+    let mut snapshot: Option<Prefix<'a>> = None;
+    let mut capture = None;
+    loop {
+        let (lower, start) = match &snapshot {
+            Some(prefix) => {
+                LIVE_QUADS.set(prefix.quads);
+                (prefix.lower.clone(), prefix.at)
+            }
+            None => {
+                LIVE_QUADS.set([0; 2]);
+                (Lower::new(parts, analysis, ask, together, wavewise), 0)
+            }
+        };
+        let (v, why) = match lower.run(&order, bad, start, capture, &mut snapshot) {
+            Err(Stop::Retry(v, why)) => (v, why),
+            result => return result,
+        };
+        if bad.insert(v, why).is_some() {
+            return Err(unsupported(0, "a phi that does not settle"));
+        }
+        if bad.len() < 3 {
+            continue;
+        }
+        let block = analysis.phi_at.get(&v).expect("retry of an IR phi").0;
+        let at = order.iter().position(|&b| b == block).expect("reachable phi");
+        if snapshot.as_ref().is_some_and(|p| p.at > at) {
+            snapshot = None;
+        }
+        // One-off retries are cheap. Amortise the clone across a run of bad phis.
+        capture = (at > 0 && snapshot.as_ref().is_none_or(|p| at >= p.at + 128))
+            .then_some(at);
+    }
+}
+
+struct Prefix<'a> {
+    at: usize,
+    lower: Lower<'a>,
+    quads: [u32; 2],
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -277,12 +321,134 @@ impl Readers {
     }
 }
 
+/// Register values are numbered consecutively before trivial phis are removed.
+/// Keep isolated large IDs in a map so sparse programs cannot grow the dense table.
+#[derive(Clone)]
+struct ValueTable<T> {
+    slots: Vec<Option<T>>,
+    overflow: HashMap<Value, T>,
+}
+
+impl<T: Copy> ValueTable<T> {
+    fn new(len: usize) -> Self {
+        Self { slots: vec![None; len], overflow: HashMap::new() }
+    }
+
+    fn get(&self, value: &Value) -> Option<&T> {
+        match self.slots.get(value.0 as usize) {
+            Some(slot) => slot.as_ref(),
+            None => self.overflow.get(value),
+        }
+    }
+
+    fn contains_key(&self, value: &Value) -> bool {
+        self.get(value).is_some()
+    }
+
+    fn insert(&mut self, value: Value, item: T) -> Option<T> {
+        match self.slots.get_mut(value.0 as usize) {
+            Some(slot) => slot.replace(item),
+            None => self.overflow.insert(value, item),
+        }
+    }
+
+    fn insert_if_absent(&mut self, value: Value, item: T) {
+        match self.slots.get_mut(value.0 as usize) {
+            Some(slot) => {
+                slot.get_or_insert(item);
+            }
+            None => {
+                self.overflow.entry(value).or_insert(item);
+            }
+        }
+    }
+
+    fn remove(&mut self, value: &Value) -> Option<T> {
+        match self.slots.get_mut(value.0 as usize) {
+            Some(slot) => slot.take(),
+            None => self.overflow.remove(value),
+        }
+    }
+}
+
+#[cfg(test)]
+mod value_table_tests {
+    use super::{Value, ValueTable};
+
+    #[test]
+    fn holes_and_outlying_ssa_ids_keep_their_own_slots() {
+        let mut t = ValueTable::new(4);
+        for id in [Value(1), Value(4), Value(u32::MAX)] {
+            assert_eq!(t.insert(id, 17), None);
+            t.insert_if_absent(id, 8);
+            assert_eq!(t.get(&id), Some(&17));
+            assert_eq!(t.insert(id, 91), Some(17));
+        }
+        for id in [Value(4), Value(1), Value(u32::MAX)] {
+            assert_eq!(t.remove(&id), Some(91));
+            assert!(!t.contains_key(&id));
+            t.insert_if_absent(id, 0);
+            assert_eq!(t.get(&id), Some(&0));
+        }
+        assert_eq!(t.get(&Value(0)), None);
+        assert_eq!(t.slots.len(), 4);
+    }
+}
+
+/// These facts depend only on the input. All retries of the same lowering share them.
+struct LowerAnalysis {
+    readers: Readers,
+    phi_at: ValueTable<(usize, usize)>,
+    def_block: ValueTable<usize>,
+    /// Same path and split budget as a fresh query. Store only its final answer.
+    live_conditions: std::cell::RefCell<HashMap<Vec<(Bool, bool)>, bool>>,
+    round16: Vec<Option<u8>>,
+    slots: usize,
+}
+
+impl LowerAnalysis {
+    fn new(x: &Parts) -> Self {
+        let p = x.p;
+        let mut count = 0usize;
+        let mut highest = 0u32;
+        for v in p.inputs.iter().map(|r| r.1).chain(p.blocks.iter().flat_map(|b| {
+            b.phis.iter().map(|phi| phi.value)
+                .chain(b.insts.iter().flat_map(|i| i.writes.iter().map(|r| r.1)))
+        })) {
+            highest = highest.max(v.0);
+            count += 1;
+        }
+        let slots = (highest as usize).saturating_add(1).min(count.saturating_mul(2));
+        let mut phi_at = ValueTable::new(slots);
+        let mut def_block = ValueTable::new(slots);
+        for (b, block) in p.blocks.iter().enumerate() {
+            for i in &block.insts {
+                for &(_, v) in &i.writes {
+                    def_block.insert(v, b);
+                }
+            }
+            for (i, phi) in block.phis.iter().enumerate() {
+                phi_at.insert(phi.value, (b, i));
+                def_block.insert(phi.value, b);
+            }
+        }
+        Self {
+            readers: Readers::of(p, x.res),
+            phi_at,
+            def_block,
+            round16: round16(p),
+            slots,
+            live_conditions: Default::default(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
-    bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
-    vals: HashMap<Value, Val>,
+    vals: ValueTable<Val>,
     floats: HashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
@@ -294,15 +460,16 @@ struct Lower<'a> {
     reordered: Reordered,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
-    phi_at: HashMap<Value, (usize, usize)>,
+    phi_at: &'a ValueTable<(usize, usize)>,
     /// Who reads each value, for [`Self::read_as_numbers`].
-    readers: Readers,
+    readers: &'a Readers,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
+    live_conditions: &'a std::cell::RefCell<HashMap<Vec<(Bool, bool)>, bool>>,
     read_phis: HashSet<Value>,
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
@@ -429,7 +596,7 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
     /// Block writing each value.
-    def_block: HashMap<Value, usize>,
+    def_block: &'a ValueTable<usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// The console instruction being lowered: its block and index there.
@@ -517,7 +684,7 @@ struct Lower<'a> {
     live_guards: HashMap<(usize, V), V>,
     /// The round mode of 16-bit float results (MODE bits 3:2) each IR block starts with, and
     /// the one in force at the instruction being lowered ([`round16`]).
-    round16: Vec<Option<u8>>,
+    round16: &'a [Option<u8>],
     mode16: Option<u8>,
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
@@ -528,14 +695,10 @@ struct Lower<'a> {
 /// after `inst`, from `mode` before it (`None`: not known). The title writes that field
 /// alone, with a constant (`s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2)`, 0 or 3).
 fn round16_after(inst: &Inst, mode: Option<u8>) -> Option<u8> {
-    match (inst.name(), &inst.fields) {
-        ("s_round_mode", Fields::Sopp { imm }) => Some((imm >> 2 & 3) as u8),
-        (
-            "s_setreg_imm32_b32" | "s_setreg_b32",
-            Fields::Sop {
-                src, imm: Some(h), ..
-            },
-        ) => {
+    match &inst.fields {
+        Fields::Sopp { imm } if inst.name() == "s_round_mode" => Some((imm >> 2 & 3) as u8),
+        Fields::Sop { src, imm: Some(h), .. }
+            if matches!(inst.name(), "s_setreg_imm32_b32" | "s_setreg_b32") => {
             let (id, off, size) = (h & 0x3F, h >> 6 & 0x1F, (h >> 11 & 0x1F) + 1);
             // (register 1 is MODE; a write that misses bits 3:2 leaves them)
             if id != 1 || off >= 4 || off + size <= 2 {
@@ -604,6 +767,7 @@ struct Gone {
 /// A run of memory loads in a region a stripped form's branch would have skipped
 /// ([`Lower::gone`]): lowered into a block of their own that a wave with no lane left
 /// does not enter.
+#[derive(Clone)]
 struct Span {
     /// The block that branches around the loads, and where both ways join.
     head: usize,
@@ -1138,7 +1302,7 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
 }
 
 /// VGPR values made of scalars ([`scalar_made`]).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Made {
     /// The instructions and VGPR joins that make such a value.
     makes: HashSet<Value>,
@@ -1849,7 +2013,7 @@ struct Meetings {
 
 /// The LDS meetings of a split program ([`Lower::split_lds`]) that are left out
 /// ([`lds_left_out`]).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct LdsLeft {
     /// LDS reads in blocks every lane runs, by (IR block, instruction).
     reads: HashSet<(usize, usize)>,
@@ -2716,18 +2880,12 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
-        bad: &'a HashMap<Value, Why>,
+        analysis: &'a LowerAnalysis,
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
     ) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
@@ -3061,21 +3219,21 @@ impl<'a> Lower<'a> {
         Lower {
             s,
             x,
-            bad,
             lane_fail: HashMap::new(),
-            vals: HashMap::new(),
+            vals: ValueTable::new(analysis.slots),
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
-            phi_at,
-            readers: Readers::of(p, x.res),
+            phi_at: &analysis.phi_at,
+            readers: &analysis.readers,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
+            live_conditions: &analysis.live_conditions,
             stale: HashSet::new(),
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
@@ -3154,18 +3312,7 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &analysis.def_block,
             cur_ir: 0,
             cur_site: (0, 0),
             made_of,
@@ -3202,7 +3349,7 @@ impl<'a> Lower<'a> {
             gone_own: None,
             span: None,
             live_guards: HashMap::new(),
-            round16: round16(p),
+            round16: &analysis.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
         }
@@ -3773,10 +3920,9 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    fn run(mut self) -> Result<Lowered, Stop> {
+    fn prepare(&mut self, order: &[usize]) -> Result<(), Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
-        let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
@@ -3791,7 +3937,7 @@ impl<'a> Lower<'a> {
         // that count to a literal (`super::counted`): they end by what
         // the code states.
         let mut counted = None;
-        for &b in &order {
+        for &b in order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
             let header = p.blocks[b].preds.iter().any(|&q| back(q))
                 && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
@@ -3827,7 +3973,25 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
-        for &b in &order {
+        Ok(())
+    }
+
+    fn run(
+        mut self,
+        order: &[usize],
+        bad: &HashMap<Value, Why>,
+        start: usize,
+        capture: Option<usize>,
+        snapshot: &mut Option<Prefix<'a>>,
+    ) -> Result<Lowered, Stop> {
+        if start == 0 {
+            self.prepare(order)?;
+        }
+        let p = self.x.p;
+        for (at, &b) in order.iter().enumerate().skip(start) {
+            if capture == Some(at) {
+                *snapshot = Some(Prefix { at, lower: self.clone(), quads: LIVE_QUADS.get() });
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -3840,7 +4004,7 @@ impl<'a> Lower<'a> {
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
-                    _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
+                    _ if bad.contains_key(&phi.value) => Val::Missing(bad[&phi.value]),
                     Reg::Scc => {
                         let v = self.s.m.phi(self.cur, self.s.t.i1);
                         self.data_phis.push((v, b, i));
@@ -3860,7 +4024,7 @@ impl<'a> Lower<'a> {
                 }
                 self.vals.insert(phi.value, val);
                 // a join of values made of scalars: what the scalars made, joined alike
-                if self.scalars.needed.contains(&phi.value) && !self.bad.contains_key(&phi.value) {
+                if self.scalars.needed.contains(&phi.value) && !bad.contains_key(&phi.value) {
                     let v = self.s.m.phi(self.cur, self.s.t.i32);
                     self.free_phis.push((v, b, i));
                     self.free.insert(phi.value, v);
@@ -4182,9 +4346,9 @@ impl<'a> Lower<'a> {
         {
             return Ok(Val::I32(f));
         }
-        let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
         match self.vals.get(&v) {
-            Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
+            Some(&Val::Missing(_)) | None
+                if self.mask_ok && (self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v)) => {
                 return self.mask_dword(v).map(Val::I32);
             }
             Some(&Val::Missing(w)) => return Err(w),
@@ -4198,7 +4362,7 @@ impl<'a> Lower<'a> {
         }
         if let Some(loaded) = self.lazy_barycentric(v) {
             loaded?;
-            return Ok(self.vals[&v]);
+            return Ok(*self.vals.get(&v).expect("value already materialized"));
         }
         Err("a value defined after its use")
     }
@@ -4388,10 +4552,8 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
-            }
+        self.readers.insts.get(&v).into_iter().flatten().any(|&(b, n)| {
+            let i = &self.x.p.blocks[b].insts[n];
             let name = i.name();
             let moves = matches!(
                 name,
@@ -5895,7 +6057,7 @@ impl<'a> Lower<'a> {
             let ty = self.s.m.type_of(inside);
             let phi = self.s.m.phi(span.join, ty);
             self.s.m.set_phi(phi, vec![(inside, tail), (other, span.head)]);
-            let val = match self.vals[&v] {
+            let val = match *self.vals.get(&v).expect("value already materialized") {
                 Val::Bit(_) => Val::Bit(phi),
                 _ => Val::I32(phi),
             };
@@ -9543,7 +9705,7 @@ impl<'a> Lower<'a> {
     /// reads the copy is not followed.
     fn read_as_numbers(&self, site: Site, inst: &Inst) -> bool {
         let p = self.x.p;
-        let r = &self.readers;
+        let r = self.readers;
         // What the load writes, and every phi that merges one of those (the least set closed
         // under that).
         let mut values: HashSet<Value> = inst.writes.iter().map(|w| w.1).collect();
@@ -10459,9 +10621,7 @@ impl<'a> Lower<'a> {
                     self.lane_bits.insert(w, carry);
                 }
                 for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
+                    self.vals.insert_if_absent(w, Val::Missing("a lane mask read as data"));
                 }
                 Ok(())
             }
@@ -10717,9 +10877,7 @@ impl<'a> Lower<'a> {
                     self.lane_bits.insert(w, flag);
                 }
                 for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
+                    self.vals.insert_if_absent(w, Val::Missing("a lane mask read as data"));
                 }
                 Ok(())
             }
@@ -11148,9 +11306,7 @@ impl<'a> Lower<'a> {
                     self.lane_bits.insert(w, carry);
                 }
                 for &(_, w) in &inst.writes {
-                    self.vals
-                        .entry(w)
-                        .or_insert(Val::Missing("a lane mask read as data"));
+                    self.vals.insert_if_absent(w, Val::Missing("a lane mask read as data"));
                 }
                 Ok(())
             }
@@ -12685,9 +12841,7 @@ impl<'a> Lower<'a> {
             self.lane_bits.insert(lo, r);
         }
         for &(_, w) in &inst.writes {
-            self.vals
-                .entry(w)
-                .or_insert(Val::Missing("a lane mask read as data"));
+            self.vals.insert_if_absent(w, Val::Missing("a lane mask read as data"));
         }
     }
 
@@ -13815,7 +13969,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         let p = self.x.p;
-        let r = &self.readers;
+        let r = self.readers;
         let mut seen = HashSet::new();
         let mut work = Vec::new();
         for k in 0..count {
@@ -15093,6 +15247,7 @@ impl<'a> Lower<'a> {
         let (p, st) = (self.x.p, self.x.st);
         let mut work: Vec<(Value, Vec<(Bool, bool)>)> =
             self.read_phis.iter().map(|&v| (v, Vec::new())).collect();
+        let mut conditions = self.live_conditions.borrow_mut();
         let mut live = HashSet::new();
         let mut seen = HashMap::<Value, Vec<Vec<(Bool, bool)>>>::new();
         while let Some((v, known)) = work.pop() {
@@ -15136,7 +15291,17 @@ impl<'a> Lower<'a> {
                     k.clone_from(&known);
                     k.push((when, taken == b));
                     k.drain(..k.len().saturating_sub(MAX_KNOWN));
-                    if !st.bools.meet(&k) {
+                    let possible = match conditions.get(k.as_slice()) {
+                        Some(&answer) => answer,
+                        None => {
+                            let answer = st.bools.meet(&k);
+                            if conditions.len() < 4096 {
+                                conditions.insert(k.clone(), answer);
+                            }
+                            answer
+                        }
+                    };
+                    if !possible {
                         continue;
                     }
                 } else if self.rpo[q] < self.rpo[b] {

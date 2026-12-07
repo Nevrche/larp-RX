@@ -45,7 +45,7 @@ use crate::ir::{EXEC, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, LaneExit, Meets, Structured};
 
 /// What [`find`] proved.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Made {
     /// Values for which the lowering keeps what the scalars make beside the register's value.
     pub needed: HashSet<Value>,

@@ -233,6 +233,7 @@ pub(crate) mod flags {
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
+#[derive(Clone)]
 pub(crate) struct Types {
     pub void: Ty,
     pub i1: Ty,
@@ -294,6 +295,7 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone)]
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
