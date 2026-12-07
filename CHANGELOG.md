@@ -3,6 +3,23 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- Saves: a slot's newest complete version that names the slot is used; a newer version that is
+  unreadable, incomplete or names another slot no longer replaces it, and older versions are kept
+  until one is found (from gamingwithhomie/larp d522834 and 4a13f4b). A version that names another
+  slot or cannot be read is no longer deleted when an older one is retired.
+
+### Added
+- Saves: a slot holding versions besides the one in use is reported at the top of the picture and
+  offered on a new F10 page, Saves: keep the version in use, or use another complete version as the
+  slot's save. Applied at once if the game has not read or written that slot in this run, else at the
+  next start, before the game reads its saves; versions not kept move to `saves\set-aside`. A slot
+  the game saved again in the meantime is left alone and offered again.
+- Notices at the top of the picture stand in one list (the pipelines' progress above or below the
+  save notice) instead of taking turns.
+
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.
