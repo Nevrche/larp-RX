@@ -754,6 +754,7 @@ impl Bools {
 /// function under any variable order, so a guard imported here holds in the same lanes
 /// (in diagnostics builds, [`Self::import`] imports each result back and checks that it
 /// is the node it came from).
+#[derive(Clone)]
 pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.

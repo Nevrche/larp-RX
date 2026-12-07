@@ -38,12 +38,14 @@ use crate::ir::{EXEC, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// A natural loop: its blocks, and its blocks that end in a branch with a way out.
+#[derive(Clone)]
 struct Loop {
     header: usize,
     blocks: Vec<bool>,
     exits: Vec<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct Alike {
     /// Values (scalars, SCC, VGPR dwords) alike in every lane of the console wave where they
     /// are written.

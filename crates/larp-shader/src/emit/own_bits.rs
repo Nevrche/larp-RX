@@ -59,7 +59,7 @@ const STALE: Why = "a lane's own-bit test used outside its round";
 const MASK: Why = "a wave OR over a mask a running lane may be outside";
 
 /// What [`find`] proved.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct OwnBits {
     /// Wave ORs (the values their sections leave) a host wave may take over its own lanes.
     pub totals: HashSet<Value>,
