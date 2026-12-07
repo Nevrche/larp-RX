@@ -1528,7 +1528,6 @@ mod gpu {
                     continue;
                 }
             };
-            clear_debug_messages(&host);
             for (label, table_words, expected) in cases {
                 match run_packed_shift_copy(&host, &shader, &src_words, &heap_words, table_words) {
                     Ok(got) if got != expected => {
@@ -1538,15 +1537,10 @@ mod gpu {
                     Err(e) => wrong.push(format!("{backend} {label}: {e}")),
                 }
             }
-            let messages = match debug_messages(&host) {
-                Ok(messages) => messages,
-                Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
-                Err(_) => Vec::new(),
-            };
-            for (severity, m) in messages {
-                eprintln!("{backend} debug layer ({severity}): {m}");
-                if gbv && severity <= 2 {
-                    wrong.push(format!("{backend}: debug layer message of severity {severity}: {m}"));
+            for m in debug_messages(&host) {
+                eprintln!("{backend} debug layer: {m}");
+                if gbv {
+                    wrong.push(format!("{backend}: debug layer message: {m}"));
                 }
             }
             ran.push(backend);
