@@ -1083,6 +1083,15 @@ impl State {
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
+    // SDL reads a DualSense itself, so the title's adaptive trigger and light bar effects,
+    // written to the pad's native HID by `playstation`, would reach nothing: with a
+    // PlayStation pad there at the start, XInput and native HID read the pads instead.
+    // shortcut: a PlayStation pad plugged in after the start still goes through SDL.
+    let sony = || playstation::hid_paths().iter().any(|p| String::from_utf16_lossy(p).to_ascii_lowercase().contains("054c"));
+    if playstation::mode() != playstation::Mode::Off && sony() {
+        tracing::info!("host pads: from XInput and native HID, for the PlayStation pad's adaptive triggers");
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
