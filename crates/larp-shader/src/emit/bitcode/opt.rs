@@ -1905,7 +1905,6 @@ impl Module {
             }
 
             let mut hoisted: Vec<u32> = Vec::new();
-            let mut hoisted_set: Vec<bool> = Vec::new();
             loop {
                 let mut round_changed = false;
                 for &b in &body {
@@ -1957,11 +1956,7 @@ impl Module {
                             }
                         });
                         if invariant {
-                            if hoisted_set.is_empty() {
-                                hoisted_set.resize(self.insts.len(), false);
-                            }
                             hoisted.push(i);
-                            hoisted_set[i as usize] = true;
                             // Tentatively place at `pred` (dominates `header`
                             // and any split preheader) so dependent ops cascade.
                             def_block[i as usize] = pred;
