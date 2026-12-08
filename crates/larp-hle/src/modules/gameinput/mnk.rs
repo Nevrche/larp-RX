@@ -1161,11 +1161,25 @@ impl StickFilter {
     }
 }
 
-/// Keeps the visible cursor inside the window's client area while the mouse
+/// Whether the window shows no cursor: the mouse captured, or let go on a
+/// menu or the map but kept in the window (the title's menus and the map
+/// draw their own cursor, as in ReVIctory); shown with the F10 menu up and
+/// after F6.
+pub(crate) fn cursor_hidden() -> bool {
+    mouse_captured() || (CONFINED.load(Ordering::Relaxed) && !crate::settings::is_open())
+}
+
+/// Keeps the cursor inside the window's client area, hidden, while the mouse
 /// is let go on a menu or the map (`on`), or lets it out.
 fn confine_cursor(on: bool) {
     let was = CONFINED.swap(on, Ordering::Relaxed);
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
+    // The cursor's look follows: hidden while kept in, shown when let out.
+    static MENU_WAS: AtomicBool = AtomicBool::new(false);
+    let menu = crate::settings::is_open();
+    if was != on || MENU_WAS.swap(menu, Ordering::Relaxed) != menu {
+        notify_window_cursor(hwnd);
+    }
     if on {
         // Again now and then: Windows drops the clip on some window changes.
         static LAST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -201,7 +201,7 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
             // SAFETY: plain cursor calls on the window's thread.
             unsafe {
-                wm::SetCursor(if mnk::mouse_captured() {
+                wm::SetCursor(if mnk::cursor_hidden() {
                     std::ptr::null_mut()
                 } else {
                     wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
