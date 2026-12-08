@@ -99,3 +99,13 @@ pub(crate) fn geometry_whole() -> bool {
 
 /// The card memory, in bytes, from which [`geometry_whole`] is worth it: 16 GiB.
 pub(crate) const GEOMETRY_WHOLE_VRAM: u64 = 16 << 30;
+
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
