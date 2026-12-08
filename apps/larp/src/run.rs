@@ -151,15 +151,19 @@ pub fn run(
             }
             _ => None,
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        use larp_game::prompts::{self, Style};
+        let dynamic = matches!(env_lc.as_deref(), Some("last_used" | "auto") | None);
+        if let Some(b) = build {
+            let (styles,pick): (Vec<Style>,prompts::hook::Pick) = if dynamic {
+                prompts::follow_input(style);
+                (vec![Style::KeyCaps,Style::PlayStation],Box::new(prompts::input_style))
+            } else {
+                (style.into_iter().collect(),Box::new(move || style))
             };
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+            if !styles.is_empty() {
+                match unsafe { prompts::hook::install(&image,b.key_prompts,styles,pick) } {
+                    Ok(()) => println!("prompts        native UI hook placed (live={dynamic})"),
+                    Err(error) => println!("prompts        hook refused: {error}"),
                 }
             }
         }

@@ -675,8 +675,17 @@ pub(crate) fn on_raw_input(lparam: isize) {
     }
     // SAFETY: a mouse's data.
     let mouse = unsafe { &raw.data.mouse };
+    // Raw button-down and wheel events count even without mouse motion.
+    // SAFETY: RAWMOUSE's button union is initialized by GetRawInputData.
+    let buttons = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+    if mouse_captured() && buttons & 0x0555 != 0 {
+        larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
+    }
     // Absolute pointers (tablets, remote desktop) give positions, not motion: left out.
     if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
+        if mouse_captured() && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+            larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
+        }
         RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
         RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
     }
