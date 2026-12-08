@@ -595,7 +595,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     };
 
     match result {
-        Ok(()) => tracing::debug!(
+        Ok(()) => tracing::info!(
             "hook: native first-person view cycle, driver head-bone vehicle camera, and camera menu settings active"
         ),
         Err(e) => tracing::warn!(

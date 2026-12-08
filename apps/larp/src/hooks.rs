@@ -2227,7 +2227,30 @@ mod fp_port;
 /// Installs the ported native first-person view cycle, driver head-bone
 /// vehicle camera attachment, and pause-menu first-person settings.
 pub fn first_person(blake3_hex: &str, base: usize) {
+    if extra_hook_off("fp") {
+        tracing::warn!("hook: the first-person and vehicle-camera hooks are left out (LARP_EXTRA_HOOKS)");
+        return;
+    }
     fp_port::install(blake3_hex, base);
+}
+
+/// The title-code hooks to leave out for a bisect, as `LARP_EXTRA_HOOKS` names
+/// them: `fp` ([`first_person`]), `rv` (`larp_hle::rv`), `map`
+/// (`larp_hle::mapmouse`), or `all`. Unset leaves every one in.
+pub fn extra_hook_off(name: &str) -> bool {
+    static OFF: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OFF.get_or_init(|| {
+        let mut off: Vec<String> = std::env::var("LARP_EXTRA_HOOKS")
+            .map(|v| v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
+        if !off.is_empty() {
+            tracing::warn!(?off, "hook: these title-code hooks are left out (LARP_EXTRA_HOOKS)");
+        }
+        off.push(String::new());
+        off
+    })
+    .iter()
+    .any(|s| s == name || s == "all")
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts

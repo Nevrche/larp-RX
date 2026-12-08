@@ -271,7 +271,7 @@ pub fn run(
     crate::heap_events::heap_events(&hash, image.base());
     // ReVictory's cheats and benchmark tools (`larp_hle::rv`): its task-queue
     // hook goes in before the title runs. Only on the build larp has hooks for.
-    if larp_game::hooks::hooks(&hash).is_some() {
+    if larp_game::hooks::hooks(&hash).is_some() && !crate::hooks::extra_hook_off("rv") {
         larp_hle::rv::start(image.base());
     }
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
@@ -279,7 +279,9 @@ pub fn run(
     unsafe { larp_hle::mousehook::install(image.base()) };
     // The world map with the mouse (with mouse and keyboard on; `LARP_MAP_MOUSE=0` leaves it out).
     // SAFETY: as above.
-    unsafe { larp_hle::mapmouse::install(image.base()) };
+    if !crate::hooks::extra_hook_off("map") {
+        unsafe { larp_hle::mapmouse::install(image.base()) };
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
