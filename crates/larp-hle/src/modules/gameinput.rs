@@ -30,6 +30,7 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod prompt_input;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -192,12 +193,17 @@ struct Packets {
     /// Per slot, what was down when last read: XInput's button bits, and
     /// above them the two triggers past half way.
     down: [u32; PADS],
+    prompt_previous: [PadState; PADS],
 }
 
 impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
-    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, style: larp_game::prompts::InputStyle) {
+        if prompt_input::pad_activity(&self.prompt_previous[slot], pad) && host::focused() {
+            larp_game::prompts::note_input(style);
+        }
+        self.prompt_previous[slot] = *pad;
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -227,6 +233,7 @@ impl Packets {
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
         self.packet[slot] = None;
+        self.prompt_previous[slot] = PadState::default();
     }
 }
 
@@ -734,6 +741,7 @@ impl Hub {
             }
             let typed = Instant::now();
             let keys = source.keys();
+            prompt_input::keys(&keys);
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
@@ -1588,7 +1596,7 @@ mod host {
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                    self.packets.read(slot, state.dwPacketNumber, down, &pad, larp_game::prompts::InputStyle::Xbox);
                     return Some(pad);
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
@@ -1670,7 +1678,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

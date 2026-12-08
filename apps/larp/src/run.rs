@@ -161,35 +161,39 @@ pub fn run(
         // Key caps name the keys the active mouse and keyboard binds (first choice of each
         // control), as the player's layout prints them, not the stand-in pad's fixed keys.
         // Ported from Jaxe.
+        use larp_game::prompts::{self, Style};
+        let dynamic = matches!(env_lc.as_deref(), Some("last_used" | "auto") | None);
         let mut driving_keys = false;
-        if style == Some(larp_game::prompts::Style::KeyCaps) {
+        if dynamic || style == Some(Style::KeyCaps) {
             if let Some(keys) = prompt_keys::on_foot() {
-                larp_game::prompts::use_bound_keys(keys);
+                prompts::use_bound_keys(keys);
             }
             // The driver seat's keys, where several act otherwise: icons are swapped to them
             // live while driving (`larp_hle::iconswap`).
             if let Some(keys) = prompt_keys::driving() {
-                driving_keys = larp_game::prompts::use_driving_keys(keys);
+                driving_keys = prompts::use_driving_keys(keys);
             }
             if let Some(printed) = prompt_keys::printed_letters() {
-                larp_game::prompts::use_printed_letters(printed);
+                prompts::use_printed_letters(printed);
             }
         }
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        if let Some(b) = build {
+            let (styles, pick): (Vec<Style>, prompts::hook::Pick) = if dynamic {
+                prompts::follow_input(style);
+                (vec![Style::KeyCaps, Style::PlayStation], Box::new(prompts::input_style))
+            } else {
+                (style.into_iter().collect(), Box::new(move || style))
             };
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+            if !styles.is_empty() {
+                match unsafe { prompts::hook::install(&image, b.key_prompts, styles, pick) } {
                     Ok(()) => {
-                        println!("prompts        {label}: hook placed");
+                        println!("prompts        native UI hook placed (live={dynamic})");
                         if driving_keys {
                             // SAFETY: the mapped, bound image; no title thread runs yet.
                             unsafe { larp_hle::iconswap::install(image.base()) };
                         }
                     }
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+                    Err(error) => println!("prompts        hook refused: {error}"),
                 }
             }
         }

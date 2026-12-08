@@ -131,6 +131,7 @@ api! {
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
@@ -207,6 +208,7 @@ unsafe fn text(s: *const c_char) -> String {
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
+    style: larp_game::prompts::InputStyle,
     state: PadState,
     /// What is down, in [`Packets`]' layout.
     down: u32,
@@ -234,7 +236,7 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets.read(slot, pad.changes, pad.down, &pad.state, pad.style);
         Some(pad.state)
     }
 
@@ -482,6 +484,7 @@ impl Thread<'_> {
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                style: prompt_style(&self.api, gamepad),
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
@@ -501,6 +504,7 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
+                    style: prompt_style(&self.api, pad.gamepad),
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
@@ -576,4 +580,12 @@ fn pump() {
             DispatchMessageW(&message);
         }
     }
+}
+
+// SDL_GamepadType PS3 / PS4 / PS5; other layouts retain the Xbox icons.
+fn prompt_style(api: &Api, pad: Gamepad) -> larp_game::prompts::InputStyle {
+    // SAFETY: called on the SDL owner thread with its open gamepad.
+    if matches!(unsafe { (api.get_gamepad_type)(pad) }, 4..=6) {
+        larp_game::prompts::InputStyle::PlayStation
+    } else { larp_game::prompts::InputStyle::Xbox }
 }
