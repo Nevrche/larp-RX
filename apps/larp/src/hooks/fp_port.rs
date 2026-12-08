@@ -4,7 +4,7 @@
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use larp_loader::{call_site, detour, replace};
+use larp_loader::{call_site, detour};
 
 const ACTION_VIEW_CYCLE_NEXT: u32 = 0xbd4a_4d8d;
 const ACTION_VIEW_CYCLE_ALT: u32 = 0xb363_75c2;
@@ -42,6 +42,7 @@ static ADDR_SET_VIEW_MODE: AtomicUsize = AtomicUsize::new(0);
 static ADDR_GAMEPLAY_DIRECTOR_PTR: AtomicUsize = AtomicUsize::new(0);
 static ADDR_FOLLOW_VEHICLE_PTR: AtomicUsize = AtomicUsize::new(0);
 static ADDR_FP_ATTACH_ORIG: AtomicUsize = AtomicUsize::new(0);
+static ADDR_IS_HOOD_ORIG: AtomicUsize = AtomicUsize::new(0);
 static ADDR_FP_HEAD_POS: AtomicUsize = AtomicUsize::new(0);
 static ADDR_FP_PITCH_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
@@ -396,22 +397,25 @@ unsafe extern "system" fn fp_is_hood_cam(mgr: *const u8) -> u8 {
     if mgr.is_null() {
         return 0;
     }
-    // SAFETY: offsets match `FUN_14510c6b0` in `game_scarlett_master.exe` 1.0.2.1.
-    unsafe {
-        if larp_hle::firstperson::on() && mgr.add(0x98).cast::<i32>().read() == 2 {
-            return 0;
-        }
-        if mgr.add(0xdc).read() == 1 {
-            return mgr.add(0xdb).read();
-        }
-        if mgr.add(0xe7).read() != 0 {
-            return 0;
-        }
-        if mgr.add(0xe6).read() != 0 {
-            return 1;
-        }
-        mgr.add(0xd9).read()
+    // The title's own answer, always. `IsHoodCam` is a detour now rather than a
+    // replacement, so the first-person view can suppress the hood cam without the
+    // hook answering for the title: a reimplementation that differed kept the
+    // in-car camera from rising to the phone.
+    let orig = ADDR_IS_HOOD_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
     }
+    // SAFETY: the detour's trampoline is `FUN_14510c6b0` with its first
+    // instructions relocated, called with the argument it was called with.
+    let title: unsafe extern "system" fn(*const u8) -> u8 = unsafe { std::mem::transmute(orig) };
+    let answer = unsafe { title(mgr) };
+    // While the first-person view is on and the view mode is 2, no hood cam:
+    // the camera is the character's eyes. `mgr+0x98` is the view mode.
+    // SAFETY: as the title reads it.
+    if larp_hle::firstperson::on() && unsafe { mgr.add(0x98).cast::<i32>().read() } == 2 {
+        return 0;
+    }
+    answer
 }
 
 unsafe extern "system" fn fp_veh_attach_pos(
@@ -577,10 +581,12 @@ pub fn install(blake3_hex: &str, base: usize) {
             )
         })
         .and_then(|()| {
-            replace(
+            detour(
                 base + fp.is_hood_cam.rva,
                 fp.is_hood_cam.entry,
+                fp.is_hood_cam.rip_relative,
                 fp_is_hood_cam as *const () as usize,
+                &ADDR_IS_HOOD_ORIG,
             )
         })
         .and_then(|()| {
