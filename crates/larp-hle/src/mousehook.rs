@@ -127,7 +127,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
+    mnk::note_look_asked();
+    if !mnk::native_mouse_enabled() || is_radial_wheel_active() || mnk::stick_forced() {
         return;
     }
     let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
@@ -240,8 +241,39 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 }
 
 /// Whether the title shows its weapon / equipment / radio wheel
-/// (`hud_quick_select`), and no pause or shop menu.
+/// (`hud_quick_select`): with no pause or shop menu, or (the car's trunk
+/// and other wheels shown while the title pauses) the wheel alone, with a
+/// player in the world, no front-end, pause menu or map
+/// (`LARP_PAUSED_WHEEL=0`: only the first).
 pub fn is_radial_wheel_active() -> bool {
+    static PAUSED_WHEEL: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !std::env::var("LARP_PAUSED_WHEEL").is_ok_and(|v| v.trim() == "0"));
+    radial_wheel_unpaused() || (*PAUSED_WHEEL && quick_select_alone())
+}
+
+/// The wheel (`hud_quick_select`) on the screen whatever the pause flags say,
+/// with a player, and no front-end, pause menu, shop menu or map.
+fn quick_select_alone() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || crate::mapmouse::is_map_active() {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        {
+            return false;
+        }
+        let Some((entries, count)) = hud_table(base) else { return false };
+        !hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+            && !hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+            && hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
+    }
+}
+
+/// [`is_radial_wheel_active`]'s first case: the wheel with no pause or shop menu.
+fn radial_wheel_unpaused() -> bool {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
