@@ -5368,9 +5368,9 @@ impl<'a> Lower<'a> {
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_is_amd() {
-            // On AMD RDNA hardware, DXIL FMax/FMin compiles directly to
-            // v_max_f32/v_min_f32 with the exact same hardware semantics.
+        if super::half_convert::native_min_max() {
+            // Verified by the startup GPU probe: DXIL FMax/FMin preserves
+            // -0 < +0 on this device and driver.
             return r;
         }
         let c = self.cur;
@@ -5622,20 +5622,38 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        if fast_legacy_mul() {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let finite_nonzero = |v: V| {
             self.s
                 .m
                 .float_value(v)
                 .is_some_and(|x| x.is_finite() && x != 0.0)
         };
-        if fast_legacy_mul() || finite_nonzero(a) || finite_nonzero(b) {
-            return self.s.m.bin(c, Bin::Mul, a, b);
+        let a_const = finite_nonzero(a);
+        let b_const = finite_nonzero(b);
+        if a_const && b_const {
+            return m;
         }
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
-        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        // Single-compare exact guard:
+        // - If one operand is a finite nonzero constant, checking only the other
+        //   operand against 0 preserves `+0` for `K * ±0` while keeping `±Inf`/`NaN`.
+        // - Otherwise `min(|a|, |b|) == 0` catches either operand being `±0`
+        //   (DXIL `FMin` returns the non-NaN operand when one input is NaN, and
+        //   `|-0| == +0`), avoiding a second compare + `or` and reducing SGPR spills.
+        let z = if a_const {
+            self.s.m.cmp(c, pred::OEQ, b, zero)
+        } else if b_const {
+            self.s.m.cmp(c, pred::OEQ, a, zero)
+        } else {
+            let abs_a = self.unary(6, a);
+            let abs_b = self.unary(6, b);
+            let min_ab = self.binary(36, abs_a, abs_b);
+            self.s.m.cmp(c, pred::OEQ, min_ab, zero)
+        };
         self.s.m.select(c, z, zero, m)
     }
 

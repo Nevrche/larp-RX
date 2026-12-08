@@ -2531,7 +2531,9 @@ fn create() -> windows::core::Result<Host> {
         let native_half_ops = is_amd && native16_ops;
         larp_shader::emit::half_convert::set_native(native_half);
         larp_shader::emit::half_convert::set_native_ops(native_half_ops);
-        tracing::info!(native_half, native_half_ops, "host shader half-float conversion and native 16-bit ALU");
+        let native_min_max = is_amd && crate::half_probe::min_max_matches(&device, &queue).unwrap_or(false);
+        larp_shader::emit::half_convert::set_native_min_max(native_min_max);
+        tracing::info!(native_half, native_half_ops, native_min_max, "host shader probes");
 
         if is_amd {
             let driver = adapter

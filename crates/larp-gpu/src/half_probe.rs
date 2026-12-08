@@ -8,19 +8,38 @@ use crate::host::{root_param_descriptor, root_signature_from_params, transition}
 /// Resources exist only during the probe and the caller's queue starts idle.
 pub(crate) fn matches(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<bool> {
     let mut support = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-    // SAFETY: all descriptors refer to data held through the call. The GPU
-    // resources, list, allocator and PSO stay alive until the fence completes.
+    // SAFETY: `support` is valid for the duration of the call.
     unsafe {
         device.CheckFeatureSupport(
             D3D12_FEATURE_D3D12_OPTIONS4,
             (&raw mut support).cast(),
             size_of_val(&support) as u32,
         )?;
-        if !support.Native16BitShaderOpsSupported.as_bool() {
-            return Ok(false);
-        }
-        let (shader, expected) = larp_shader::emit::half_convert::probe();
-        let size = size_of_val(expected.as_slice()) as u64;
+    }
+    if !support.Native16BitShaderOpsSupported.as_bool() {
+        return Ok(false);
+    }
+    let (shader, expected) = larp_shader::emit::half_convert::probe();
+    run_probe(device, queue, &shader, &expected, "half-float conversion")
+}
+
+/// Check whether DXIL `FMax`/`FMin` preserve signed-zero ordering (`-0 < +0`) on this device.
+pub(crate) fn min_max_matches(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<bool> {
+    let (shader, expected) = larp_shader::emit::half_convert::min_max_probe();
+    run_probe(device, queue, &shader, &expected, "signed-zero min/max")
+}
+
+fn run_probe(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    shader: &[u8],
+    expected: &[[u32; 2]],
+    label: &str,
+) -> Result<bool> {
+    // SAFETY: all descriptors refer to data held through the call. The GPU
+    // resources, list, allocator and PSO stay alive until the fence completes.
+    unsafe {
+        let size = size_of_val(expected) as u64;
         let mut uav = root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0);
         uav.Anonymous.Descriptor.RegisterSpace = larp_shader::emit::ROOT_CBV_SPACE;
         let root = root_signature_from_params(device, &[uav])?;
@@ -106,9 +125,10 @@ pub(crate) fn matches(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Resu
                 .map(|(i, (a, e))| format!("#{i}: got=[{:#x},{:#x}] expected=[{:#x},{:#x}]", a[0], a[1], e[0], e[1]))
                 .collect();
             tracing::info!(
+                probe = label,
                 total = expected.len(),
                 first_mismatches = mismatches.join("; "),
-                "host shader half-float conversion probe mismatch"
+                "host shader probe mismatch"
             );
         }
         readback.Unmap(0, Some(&D3D12_RANGE::default()));
@@ -136,6 +156,24 @@ mod tests {
                 })
                 .unwrap();
             assert!(matches(&device, &queue).unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 GPU to probe signed-zero FMin/FMax behavior"]
+    fn native_min_max_preserves_signed_zero() {
+        // SAFETY: the queue belongs to the device and both outlive the dispatch.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let queue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(min_max_matches(&device, &queue).unwrap());
         }
     }
 }

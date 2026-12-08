@@ -7,6 +7,7 @@ use super::shader::{Shader, flags};
 
 static NATIVE: AtomicBool = AtomicBool::new(false);
 static NATIVE_OPS: AtomicBool = AtomicBool::new(false);
+static NATIVE_MIN_MAX: AtomicBool = AtomicBool::new(false);
 
 /// Select native instructions after the device probe. Part of the shader cache key.
 pub fn set_native(on: bool) {
@@ -30,6 +31,16 @@ pub fn native_ops() -> bool {
         Some("0") => false,
         _ => NATIVE_OPS.load(Relaxed),
     }
+}
+
+/// Whether the active GPU/driver preserves `-0 < +0` through raw DXIL `FMin`/`FMax`
+/// (verified by [`min_max_probe`] at device startup). Part of the shader cache key.
+pub fn set_native_min_max(on: bool) {
+    NATIVE_MIN_MAX.store(on, Relaxed);
+}
+
+pub fn native_min_max() -> bool {
+    NATIVE_MIN_MAX.load(Relaxed)
 }
 impl Shader {
     pub(super) fn narrow_native(&mut self, block: usize, f: V, toward_zero: bool) -> V {
@@ -188,6 +199,70 @@ pub fn probe() -> (Vec<u8>, Vec<[u32; 2]>) {
     (shader.finish(), expected)
 }
 
+// Pairs `(a_bits, b_bits)` and expected `[FMax(a, b), FMin(a, b)]` bit patterns
+// under RDNA `v_max_f32`/`v_min_f32` semantics (`-0 < +0`, non-NaN preferred).
+const MIN_MAX_CASES: &[(u32, u32, u32, u32)] = &[
+    (0x0000_0000, 0x8000_0000, 0x0000_0000, 0x8000_0000), // (+0, -0)
+    (0x8000_0000, 0x0000_0000, 0x0000_0000, 0x8000_0000), // (-0, +0)
+    (0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000), // (+0, +0)
+    (0x8000_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000), // (-0, -0)
+    (0x0000_0000, 0x3f80_0000, 0x3f80_0000, 0x0000_0000), // (+0, 1.0)
+    (0x8000_0000, 0xbf80_0000, 0x8000_0000, 0xbf80_0000), // (-0, -1.0)
+    (0x7fc0_0000, 0x8000_0000, 0x8000_0000, 0x8000_0000), // (qNaN, -0)
+    (0x0000_0000, 0x7fc0_0000, 0x0000_0000, 0x0000_0000), // (+0, qNaN)
+];
+
+/// Compute probe checking whether DXIL `FMax`/`FMin` preserve signed-zero ordering
+/// (`-0 < +0`) on the active device and driver. Output root UAV is `u0, space 1`.
+pub fn min_max_probe() -> (Vec<u8>, Vec<[u32; 2]>) {
+    let mut shader = Shader::new(false);
+    shader.threads = Some([1, 1, 1]);
+    let c = shader.entry;
+    let mut a_vals = Vec::with_capacity(MIN_MAX_CASES.len());
+    let mut b_vals = Vec::with_capacity(MIN_MAX_CASES.len());
+    let mut expected = Vec::with_capacity(MIN_MAX_CASES.len());
+    for &(a, b, hi, lo) in MIN_MAX_CASES {
+        a_vals.push(shader.m.i32(a));
+        b_vals.push(shader.m.i32(b));
+        expected.push([hi, lo]);
+    }
+    let ty = shader.m.array(a_vals.len() as u32, shader.t.i32);
+    let a_data = shader.m.aggregate(ty, &a_vals);
+    let b_data = shader.m.aggregate(ty, &b_vals);
+    let a_table = shader.m.constant_global("min_max_a", a_data);
+    let b_table = shader.m.constant_global("min_max_b", b_data);
+    let zero = shader.m.i32(0);
+    let lane = shader.op(c, "threadId.i32", Attr::ReadNone, shader.t.i32, 93, &[zero]);
+    let a_ptr = shader.m.element(c, a_table, lane);
+    let b_ptr = shader.m.element(c, b_table, lane);
+    let a_bits = shader.m.load(c, a_ptr);
+    let b_bits = shader.m.load(c, b_ptr);
+    let a = shader.m.cast(c, Cast::Bitcast, a_bits, shader.t.f32);
+    let b = shader.m.cast(c, Cast::Bitcast, b_bits, shader.t.f32);
+    let hi = shader.op(c, "binary.f32", Attr::ReadNone, shader.t.f32, 35, &[a, b]);
+    let lo = shader.op(c, "binary.f32", Attr::ReadNone, shader.t.f32, 36, &[a, b]);
+    let hi_bits = shader.m.cast(c, Cast::Bitcast, hi, shader.t.i32);
+    let lo_bits = shader.m.cast(c, Cast::Bitcast, lo, shader.t.i32);
+    let target = shader.root_uav_handle(0);
+    let three = shader.m.i32(3);
+    let byte = shader.m.bin(c, Bin::Shl, lane, three);
+    let undef = shader.m.undef(shader.t.i32);
+    let mask = shader.m.i8(3);
+    let align = shader.m.i32(4);
+    shader.op(
+        c,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        shader.t.void,
+        140,
+        &[
+            target, byte, undef, hi_bits, lo_bits, undef, undef, mask, align,
+        ],
+    );
+    shader.m.terminate(c, Term::Ret);
+    (shader.finish(), expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +292,12 @@ mod tests {
         if super::super::shader_opt() & super::super::bitcode::opt::DEAD != 0 {
             assert_eq!(features(&s.finish()) & 0x4_0000, 0);
         }
+    }
+
+    #[test]
+    fn min_max_probe_emits_valid_dxil_without_16bit_ops() {
+        let (dxil, expected) = min_max_probe();
+        assert_eq!(expected.len(), MIN_MAX_CASES.len());
+        assert_eq!(features(&dxil) & 0x4_0000, 0);
     }
 }
