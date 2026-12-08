@@ -28,6 +28,8 @@ mod hooks;
 pub mod prepare;
 mod after;
 pub mod callhook;
+pub mod ps5_rumble;
+pub mod vehicle_notch;
 mod relocate;
 mod replay;
 pub mod resolve;
