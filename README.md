@@ -12,7 +12,7 @@ A fork of [oopsmishap/larp-amd](https://github.com/oopsmishap/larp-amd), which i
   - **#835** — upstream CPU/GPU/audio/format backports
 - Includes the `hoist_loops` fix for the descriptor/view-heap page fault (`0x887A0006`) found while testing #833 on the RX 9070 XT.
 - Includes the Lucia makeup fix from larpcity/larp **#3260 + #3261** (compact MRT export routing and bounded scalar table reads); Strawberry Latte and Blackberry Crimson now render naturally on RX 9070 XT.
-- **v1.2 release:** [larp-rx v1.2](https://github.com/Nevrche/larp-RX/releases/tag/v1.2) — v1.1 plus larpcity/larp **PR #768**: the new LarpCity F10 menu and DualSense input layer. Verified in game on the RX 9070 XT (F10 menu, PS5 controller triggers, keyboard, first person, FSR frame generation at 2x, no crashes).
+- **v1.2 release:** [larp-rx v1.2](https://github.com/Nevrche/larp-RX/releases/tag/v1.2) — v1.1 plus iceboerg00/larp-amd **PR #768**: the new LarpCity F10 menu and DualSense input layer. Verified in game on the RX 9070 XT (F10 menu, PS5 controller triggers, keyboard, first person, FSR frame generation at 2x, no crashes).
 - **v1.1 release:** [larp-rx v1.1](https://github.com/Nevrche/larp-RX/releases/tag/v1.1) — full 4.6.1-based package with the v1 stack and the Lucia makeup fix.
 - **v1 release:** [larp-rx v1](https://github.com/Nevrche/larp-RX/releases/tag/v1) — original stack release.
 - Base-to-stack diff summary: [STACK-DIFF.md](https://github.com/Nevrche/larp-RX/blob/main/STACK-DIFF.md).

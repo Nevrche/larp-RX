@@ -4,7 +4,7 @@
 - **Stack:** `b75fdf3cc706d05ed44a447b1065ec9581126030` (Nevrche/larp-RX main)
 - **Diff:** 199 files changed, **+41,666 / −2,957**, across **171 commits**.
 
-v1.2 adds larpcity/larp **PR #768** (LarpCity DualSense and F10 menu) on top of this stack; that merge changes the input/menu/overlay layer only, and the shader set is unchanged.
+v1.2 adds iceboerg00/larp-amd **PR #768** (LarpCity DualSense and F10 menu) on top of this stack; that merge changes the input/menu/overlay layer only, and the shader set is unchanged.
 
 This is the fork’s `main`, not a clean merge of only #832—#835. It contains the four split areas (queues/fed heap, shader translator, card memory, host backports) plus later main-branch integration and upstream work. The four-PR-specific fixes are the newest commits at the bottom of this file.
 
