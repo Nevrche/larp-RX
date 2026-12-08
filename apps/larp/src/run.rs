@@ -121,11 +121,64 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-    larp_hle::modules::gameinput::install_dualsense_triggers();
+    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
+    // and PC Keyboard key-cap prompts:
+    //   LARP_PROMPTS=auto (default): PlayStation prompts if a DualSense/DS4 pad is connected
+    //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
+    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    // The settings file first: mouse and keyboard is a setting of the title's (`darner_mouse`,
+    // the launcher's Controls tab and F10), and `auto` asks whether it is on.
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    {
+        let prompts_env = std::env::var("LARP_PROMPTS").ok();
+        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let style = match env_lc.as_deref() {
+            Some("xbox") => None,
+            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
+            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
+            _ if larp_hle::modules::gameinput::playstation_pad_present() => {
+                Some(larp_game::prompts::Style::PlayStation)
+            }
+            _ if larp_hle::modules::gameinput::mouse::mnk_enabled() => {
+                Some(larp_game::prompts::Style::KeyCaps)
+            }
+            _ => None,
+        };
+        if let Some(style) = style {
+            let label = match style {
+                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
+                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+            };
+            if style == larp_game::prompts::Style::KeyCaps && larp_hle::modules::gameinput::mouse::mnk_enabled() {
+                larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
+            }
+            if let Some(b) = build {
+                let styles: Vec<_> = vec![style];
+                let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
+                if !styles.is_empty() {
+                    match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
+                        Ok(()) => println!("prompts        {label}: hook placed"),
+                        Err(refused) => println!("prompts        {label}: {refused}"),
+                    }
+                }
+            }
+        }
+        larp_hle::modules::gameinput::install_dualsense_triggers();
+    }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
+    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
+    // normally or unwinds after startup.
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            larp_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file first, before the hooks and button prompts that read it.
@@ -161,66 +214,6 @@ pub fn run(
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
-        }
-    }
-    // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts, after the settings file (its `darner_mouse`):
-    //   LARP_PROMPTS=auto (default): key caps when mouse and keyboard was asked for
-    //     (LARP_MNK=1 / darner_mouse = on, or LARP_CONTROLS=mnk), else PlayStation prompts
-    //     if a DualSense/DS4 pad is connected, else Xbox
-    //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
-    //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
-    //   LARP_PROMPTS=xbox: keep stock Xbox prompts
-    {
-        use larp_hle::modules::gameinput::{self, prompt_keys};
-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ if prompt_keys::wanted() => Some(larp_game::prompts::Style::KeyCaps),
-            _ if gameinput::playstation_pad_present() => Some(larp_game::prompts::Style::PlayStation),
-            _ => None,
-        };
-        // Key caps name the keys the active mouse and keyboard binds (first choice of each
-        // control), as the player's layout prints them, not the stand-in pad's fixed keys.
-        // Ported from Jaxe.
-        use larp_game::prompts::{self, Style};
-        let dynamic = matches!(env_lc.as_deref(), Some("last_used" | "auto") | None);
-        let mut driving_keys = false;
-        if dynamic || style == Some(Style::KeyCaps) {
-            if let Some(keys) = prompt_keys::on_foot() {
-                prompts::use_bound_keys(keys);
-            }
-            // The driver seat's keys, where several act otherwise: icons are swapped to them
-            // live while driving (`larp_hle::iconswap`).
-            if let Some(keys) = prompt_keys::driving() {
-                driving_keys = prompts::use_driving_keys(keys);
-            }
-            if let Some(printed) = prompt_keys::printed_letters() {
-                prompts::use_printed_letters(printed);
-            }
-        }
-        if let Some(b) = build {
-            let (styles, pick): (Vec<Style>, prompts::hook::Pick) = if dynamic {
-                prompts::follow_input(style);
-                (vec![Style::KeyCaps, Style::PlayStation], Box::new(prompts::input_style))
-            } else {
-                (style.into_iter().collect(), Box::new(move || style))
-            };
-            if !styles.is_empty() {
-                match unsafe { prompts::hook::install(&image, b.key_prompts, styles, pick) } {
-                    Ok(()) => {
-                        println!("prompts        native UI hook placed (live={dynamic})");
-                        if driving_keys {
-                            // SAFETY: the mapped, bound image; no title thread runs yet.
-                            unsafe { larp_hle::iconswap::install(image.base()) };
-                        }
-                    }
-                    Err(error) => println!("prompts        hook refused: {error}"),
-                }
-            }
         }
     }
     larp_loader::report_crashes();
@@ -259,7 +252,6 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
-    crate::hooks::dualsense(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -274,14 +266,17 @@ pub fn run(
     if larp_game::hooks::hooks(&hash).is_some() && !crate::hooks::extra_hook_off("rv") {
         larp_hle::rv::start(image.base());
     }
-    // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
+    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mousehook::install(image.base()) };
-    // The world map with the mouse (with mouse and keyboard on; `LARP_MAP_MOUSE=0` leaves it out).
-    // SAFETY: as above.
     if !crate::hooks::extra_hook_off("map") {
         unsafe { larp_hle::mapmouse::install(image.base()) };
     }
+    // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mousehook::install(image.base()) };
+    // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -568,5 +563,125 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+/// The start options chosen in the settings menu (its own file beside the
+/// title's settings file, `larp_hle::settings`): each variable the
+/// environment does not set is set from it. Run before the advisor, mods and
+/// title. From LarpCity; its options for LarpCity-only GPU paths (MFG
+/// unlocker, Streamline frame generation, stretch, display mode) are left out,
+/// and the budgets stay larp-amd's (options.ini).
+pub fn menu_choices(exe: &Path) {
+    let Ok(cfg) = larp_core::Config::load() else { return };
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return };
+    let settings = storage.with_file_name("settings.ini");
+    let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
+        ("controls", "LARP_CONTROLS", |v| match v {
+            "mnk" => Some("mnk"),
+            "pad" => Some("pad"),
+            _ => None,
+        }),
+        ("prompts", "LARP_PROMPTS", |v| match v {
+            "xbox" => Some("xbox"),
+            "playstation" => Some("playstation"),
+            "keys" => Some("keys"),
+            _ => None,
+        }),
+        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", |v| match v {
+            "medium" => Some("medium"),
+            "weak" => Some("weak"),
+            "off" => Some("off"),
+            _ => None,
+        }),
+        ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
+            "off" => Some("off"),
+            "blue" => Some("blue"),
+            "red" => Some("red"),
+            "amber" => Some("amber"),
+            "magenta" => Some("magenta"),
+            "white" => Some("white"),
+            _ => None,
+        }),
+        ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
+            "0" => Some("0"),
+            "4" => Some("4"),
+            "6" => Some("6"),
+            "8" => Some("8"),
+            "10" => Some("10"),
+            "12" => Some("12"),
+            "14" => Some("14"),
+            _ => None,
+        }),
+        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
+            "mini" => Some("mini"),
+            "1" | "medium" => Some("medium"),
+            _ => None,
+        }),
+        ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
+        ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
+            "top-right" => Some("top-right"),
+            "bottom-left" => Some("bottom-left"),
+            "bottom-right" => Some("bottom-right"),
+            _ => None,
+        }),
+        ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
+            "0" => Some("0"),
+            "25" => Some("25"),
+            "75" => Some("75"),
+            "100" => Some("100"),
+            _ => None,
+        }),
+        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
+            "50" => Some("50"),
+            "60" => Some("60"),
+            "70" => Some("70"),
+            "80" => Some("80"),
+            "90" => Some("90"),
+            "110" => Some("110"),
+            "120" => Some("120"),
+            "130" => Some("130"),
+            "140" => Some("140"),
+            "150" => Some("150"),
+            _ => None,
+        }),
+        ("panel_color", "LARP_PANEL_COLOR", |v| match v {
+            "plum" => Some("plum"),
+            "graphite" => Some("graphite"),
+            "navy" => Some("navy"),
+            "petrol" => Some("petrol"),
+            "forest" => Some("forest"),
+            "wine" => Some("wine"),
+            "violet" => Some("violet"),
+            "brown" => Some("brown"),
+            "midnight" => Some("midnight"),
+            _ => None,
+        }),
+    ];
+    for (key, var, to) in vars {
+        if std::env::var_os(var).is_some() {
+            continue;
+        }
+        if let Some(to) = value(key).as_deref().and_then(to) {
+            // SAFETY: at the start, before any thread of ours reads the environment.
+            unsafe { std::env::set_var(var, to) };
+            larp_hle::settings::set_by_menu(var);
+            println!("settings       menu: {var}={to}");
+        }
     }
 }

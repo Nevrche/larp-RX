@@ -108,7 +108,7 @@ fn events(points: egui::Vec2) -> (Vec<egui::Event>, egui::Modifiers) {
 /// brings the buffer to a render target).
 pub(crate) fn shown() -> bool {
     input::poll();
-    super::menu_open() || super::larp_panels::shown()
+    super::menu_open()
 }
 
 /// Records the drawer onto `target` (of that size and format, in state
@@ -127,7 +127,7 @@ pub(crate) fn draw(
     again: bool,
 ) -> Option<Vec<ID3D12Resource>> {
     let menu = super::menu_open();
-    if !menu && !super::larp_panels::shown() {
+    if !menu {
         if let Some(p) = PANEL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.primitives.clear();
             p.laid_for = None;
@@ -207,7 +207,6 @@ pub(crate) fn draw(
     let (stats, state, actions) = (&p.stats, &mut p.menu, &mut p.actions);
     let mut closed = false;
     let output = ctx.run(raw, |ctx| {
-        super::larp_panels::draw(ctx);
         if menu && !ui::menu(ctx, stats, state, actions) {
             closed = true;
         }

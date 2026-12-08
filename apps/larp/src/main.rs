@@ -214,6 +214,8 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // The start options chosen in the settings menu, where the environment leaves them.
+            run::menu_choices(&exe);
             if execute {
                 advisor::check();
                 mods::load_mfg();
