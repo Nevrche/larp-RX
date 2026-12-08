@@ -1568,7 +1568,7 @@ mod queue_tests {
         };
 
         let req = Request {
-            options: 0,
+            options: ZLIB,
             destination: ptr.cast(),
             _page_offset: 0,
             destination_size: 64,
@@ -1696,7 +1696,7 @@ mod queue_tests {
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
+            .push(Command::Read(test_req(source_size, ZLIB), None));
         lanes.submit(id);
     }
 

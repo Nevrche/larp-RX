@@ -105,12 +105,12 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with(parts, Lower::finish_lowered)
+    lower_with(parts, |l| l.finish_lowered())
 }
 
 #[cfg(test)]
 fn lower_with_module(parts: &Parts) -> Result<(Lowered, super::bitcode::Module), ShaderError> {
-    lower_with(parts, Lower::finish_with_module)
+    lower_with(parts, |l| l.finish_with_module())
 }
 
 fn lower_with<T>(
