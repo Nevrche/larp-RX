@@ -1,7 +1,7 @@
 # Base → stack diff
 
 - **Base:** `6b5c936a56d376f6b3d24225be9cd855eae73b5a` (larp-amd 4.6.1 merge)
-- **Stack:** `b75fdf3cc706d05ed44a447b1065ec9581126030` (Nevrche/larp-amd main)
+- **Stack:** `b75fdf3cc706d05ed44a447b1065ec9581126030` (Nevrche/larp-RX main)
 - **Diff:** 199 files changed, **+41,666 / −2,957**, across **171 commits**.
 
 This is the fork’s `main`, not a clean merge of only #832–#835. It contains the four split areas (queues/fed heap, shader translator, card memory, host backports) plus later main-branch integration and upstream work. The four-PR-specific fixes are the newest commits at the bottom of this file.
@@ -79,6 +79,6 @@ Vs base: +23.1% mean fps, −18.6% median frame time. Vs #787: about +2% fps / �
 git diff 6b5c936..b75fdf3
 ```
 
-GitHub compare: https://github.com/Nevrche/larp-amd/compare/6b5c936...b75fdf3
+GitHub compare: https://github.com/Nevrche/larp-RX/compare/6b5c936...b75fdf3
 
 The full 199-file patch is the command above; this file is the summary, not the patch itself.
