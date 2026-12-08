@@ -16435,6 +16435,75 @@ impl Host {
         }
     }
 
+    /// A UAV-capable buffer in `D3D12_HEAP_TYPE_GPU_UPLOAD` card memory,
+    /// mapped for CPU writes (write-combined; never read by the CPU).
+    /// 64–512 KiB buffers are placed in `Kind::Zeroed` heaps; larger buffers
+    /// are committed in `GPU_UPLOAD` and persistently mapped.
+    /// Returns `None` if GPU upload heaps are unavailable or creation/mapping
+    /// fails, so callers fall back to [`Host::uav_buffer`] + staging.
+    #[track_caller]
+    pub(crate) fn uav_buffer_mapped(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !self.gpu_upload_heaps() {
+            return None;
+        }
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        if let Some((b, data)) = crate::heaps::zeroed_buffer_mapped(&self.device, pool, size) {
+            note_buffer("unordered access, placed zeroed (direct upload)", &b, size);
+            return Some((b, data));
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a GPU_UPLOAD buffer.
+        let made = {
+            let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Buffer);
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            }
+        };
+        let buffer = match made {
+            Ok(()) => buffer?,
+            Err(e) => {
+                tracing::debug!(error = %e, size, "host buffers: no GPU_UPLOAD buffer; falling back to staged copy");
+                return None;
+            }
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: live GPU_UPLOAD buffer; empty read range (CPU writes only).
+        let mapped = unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)) };
+        if mapped.is_err() || data.is_null() {
+            return None;
+        }
+        crate::hostmem::committed(pool, &heap, &buffer);
+        note_buffer("unordered access, GPU_UPLOAD mapped", &buffer, size);
+        Some((buffer, data.cast()))
+    }
+
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
     /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a heap of its
     /// own in the card's memory, `lead + size` bytes, running to its end,

@@ -129,6 +129,11 @@ pub(crate) struct Shadow {
     /// the card's memory over a resizable BAR: write-combined, so it is
     /// written and never read ([`crate::perf_flags::fed_gpu_upload`]).
     fed_mapped: usize,
+    /// Of a buffer object or non-readback taken buffer: the CPU mapping of
+    /// `buffer` in a `D3D12_HEAP_TYPE_GPU_UPLOAD` heap, where CPU writes go
+    /// straight to VRAM without staging arenas or the copy queue (0: staged
+    /// through `OWNED_SENDS` as before; [`crate::perf_flags::opt_direct_upload`]).
+    direct_mapped: usize,
     /// Of such a copy: a buffer object the CPU writes and the GPU only
     /// reads (`crate::bufobj`). Shaped as the copy of memory the GPU owns,
     /// but its truth is title memory, whose bytes go up to it at its first
@@ -1966,6 +1971,7 @@ impl Shadow {
             fed: false,
             lines: None,
             fed_mapped: 0,
+            direct_mapped: 0,
             uploaded: None,
             readback: None,
             held: Default::default(),
@@ -2010,6 +2016,12 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken {
+            crate::copyback::readbacks::of(start as usize, len as usize)
+        } else {
+            None
+        };
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset, generation)| {
             let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap, generation));
             if buffer.is_none() {
@@ -2017,20 +2029,32 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        let mut direct_mapped = 0usize;
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .uav_buffer_from(&heap, offset, size)
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
-            slab = Some(placed);
-            Some(buffer)
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        let buffer = if let Some(buffer) = pooled {
+            buffer
+        } else if taken
+            && readback.is_none()
+            && crate::perf_flags::opt_direct_upload()
+            && let Some((buffer, data)) = host()?.uav_buffer_mapped(crate::hostmem::Pool::Copies, size)
+        {
+            direct_mapped = data as usize;
+            buffer
+        } else {
+            // Else placed with other copies (`crate::ownedslab`), zeroed as a
+            // committed buffer is.
+            let placed_buf = (|| {
+                let (heap, offset, placed) = crate::ownedslab::place(size)?;
+                let buffer = host()?
+                    .uav_buffer_from(&heap, offset, size)
+                    .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
+                slab = Some(placed);
+                Some(buffer)
+            })();
+            match placed_buf {
+                Some(buffer) => buffer,
+                None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2040,7 +2064,8 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.taken = taken;
+        shadow.direct_mapped = direct_mapped;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2049,7 +2074,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2112,6 +2137,12 @@ impl Shadow {
     /// writes the title's bytes, if it is mapped (`crate::heapfeed`).
     pub(crate) fn fed_mapped(&self) -> Option<*mut u8> {
         (self.fed_mapped != 0).then_some(self.fed_mapped as *mut u8)
+    }
+
+    /// Of a buffer object or non-readback taken buffer: its CPU mapping in
+    /// `GPU_UPLOAD` card memory, if enabled and available.
+    fn direct_mapped(&self) -> Option<*mut u8> {
+        (self.direct_mapped != 0).then_some(self.direct_mapped as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2217,7 +2248,16 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let mut direct_mapped = 0usize;
+        let buffer = if crate::perf_flags::opt_direct_upload()
+            && let Some((buffer, data)) = host.uav_buffer_mapped(crate::hostmem::Pool::Copies, size)
+        {
+            direct_mapped = data as usize;
+            buffer
+        } else {
+            host.uav_buffer(crate::hostmem::Pool::Copies, size)?
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2225,6 +2265,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.direct_mapped = direct_mapped;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3897,7 +3938,64 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
+/// Writes `shadow`'s title bytes directly into its `GPU_UPLOAD` card memory
+/// mapping, bypassing `OWNED_SENDS`, staging arenas, and the copy queue.
+/// Returns `true` if the direct write happened, `false` if the caller should
+/// fall back to staged upload.
+fn direct_upload(shadow: &Shadow, why: Upload) -> bool {
+    if shadow.readback.is_some() {
+        return false;
+    }
+    let Some(data) = shadow.direct_mapped() else {
+        return false;
+    };
+    let len = shadow.len;
+    // SAFETY: `data` is the persistent GPU_UPLOAD mapping of `shadow.buffer`,
+    // sized to `len.next_multiple_of(64 KiB) >= len`, valid while `shadow` lives.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    match &shadow.uploaded {
+        Some(object) => {
+            let why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; len as usize];
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::bufobj::sent(object, why, &beside);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                crate::bufobj::sent(object, why, into);
+            }
+        }
+        None => {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            if !matches!(why, Upload::Readback) {
+                let i = why as usize * 2;
+                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+            }
+        }
+    }
+    // Flush write-combined stores before any subsequent `ExecuteCommandLists`.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    true
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if direct_upload(shadow, why) {
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4591,7 +4689,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let direct_first = first && copy.direct_mapped().is_some() && copy.readback.is_none();
+            let sends = if first && !direct_first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -4617,6 +4716,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if first && copy.uploaded.is_none() {
                 entry.upload = false;
             }
+            if direct_first {
+                direct_upload(&copy, Upload::First);
+            }
             let old = if stale { entry.shadow.take() } else { None };
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
@@ -4625,7 +4727,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
+                None if first && !direct_first => no_upload(&copy),
                 None => {}
             }
             if let Some(old) = old {

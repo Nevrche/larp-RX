@@ -658,6 +658,17 @@ const ZEROED_MOST: u64 = 512 << 10;
 /// (`ExecuteCommandLists` orders what the CPU wrote before it).
 #[track_caller]
 pub(crate) fn zeroed_buffer(device: &ID3D12Device, pool: crate::hostmem::Pool, size: u64) -> Option<ID3D12Resource> {
+    zeroed_buffer_mapped(device, pool, size).map(|(b, _)| b)
+}
+
+/// As [`zeroed_buffer`], also returning the CPU write-combined mapping of the
+/// placed piece in its `GPU_UPLOAD` heap (valid while the buffer is live).
+#[track_caller]
+pub(crate) fn zeroed_buffer_mapped(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+) -> Option<(ID3D12Resource, *mut u8)> {
     let len = size.max(1).next_multiple_of(STEP);
     if len > ZEROED_MOST || !zeroed_on(device) {
         return None;
@@ -671,7 +682,19 @@ pub(crate) fn zeroed_buffer(device: &ID3D12Device, pool: crate::hostmem::Pool, s
     unsafe { std::ptr::write_bytes(data, 0, len as usize) };
     // The write-combined stores done before the buffer is handed out.
     std::sync::atomic::fence(Ordering::SeqCst);
-    place_in(device, Kind::Zeroed, pool, size, len, heap, number, at, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    let buf = place_in(
+        device,
+        Kind::Zeroed,
+        pool,
+        size,
+        len,
+        heap,
+        number,
+        at,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )?;
+    Some((buf, data))
 }
 
 /// Whether [`zeroed_buffer`] places: the host has GPU upload heaps, and

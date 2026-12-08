@@ -109,3 +109,18 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
         "skip submitting untouched title command lists",
     )
 }
+
+/// Buffer objects (`crate::bufobj`) and non-readback taken buffers
+/// (`crate::wcheap`) are placed in `D3D12_HEAP_TYPE_GPU_UPLOAD` memory and
+/// written directly by the CPU on `Upload::First` / `Upload::Written`,
+/// bypassing staging arenas, the copy queue, and cross-queue `copy_fence`
+/// waits (`LARP_OPT_DIRECT_UPLOAD=0` disables).
+#[inline]
+pub(crate) fn opt_direct_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_DIRECT_UPLOAD",
+        "direct GPU_UPLOAD writes for buffer objects and taken buffers",
+    )
+}
