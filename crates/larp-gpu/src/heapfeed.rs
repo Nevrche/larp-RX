@@ -435,6 +435,18 @@ impl Feed {
         // `dst` is `to - from` bytes of the heap's mapping (title address
         // `start` is its first byte), written by this thread under the feed's
         // lock, as every announcement of the heap is.
+        // With the check: snapshot into the model first, then write-combine
+        // into the mapped heap (never read back from write-combined memory).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[offset..offset + (to - from)];
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `dst` is `to - from` bytes of mapped GPU_UPLOAD memory,
+            // apart from `model`.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            std::sync::atomic::fence(Ordering::SeqCst);
+            return Some(());
+        }
         take(from, dst, to - from);
         // The write-combined stores, done before the card may read them.
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -916,6 +928,11 @@ pub fn written(address: usize, len: usize, event: Event) {
                     count(2 * event as usize + 1, (b - a) as u64);
                     if dedup_on() {
                         feed.forget_sent(a, b);
+                    }
+                    // With the check: the differing runs this covers are stated.
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        follow.stated(a, b, event, model, start);
                     }
                     continue;
                 }
