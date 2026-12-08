@@ -1114,8 +1114,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
         read.widen();
-        read.host_access();
+        // Before `host_access`: merging two barriers that each pass `global_takes()`
+        // can give an access pair no texture layout supports, and the merged one
+        // must be sanitized too (Copilot, #787).
         read.coalesce();
+        read.host_access();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
