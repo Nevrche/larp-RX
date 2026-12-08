@@ -308,11 +308,10 @@ unsafe extern "system" fn fp_enforce_restrictions(mgr: *mut u8) {
     unsafe {
         let enforce: EnforceFn = std::mem::transmute(enforce_addr);
         if !enabled {
-            if mgr.add(0x98).cast::<i32>().read() == 2 && set_mode_addr != 0 {
-                let set_mode: SetModeFn = std::mem::transmute(set_mode_addr);
-                set_mode(mgr, 0);
-                mgr.add(0xd8).write(1);
-            }
+            // The option is off: the title's own enforcement, untouched. Forcing the
+            // view mode away from 2 here on every call also took the first-person-like
+            // moments the title runs for itself, such as the camera rising to the phone
+            // in a car (the option's own release is the transition above).
             enforce(mgr);
         } else {
             let meta_expr = mgr.add(0x30).cast::<usize>().read();
