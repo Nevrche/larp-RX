@@ -12,6 +12,7 @@ A fork of [oopsmishap/larp-amd](https://github.com/oopsmishap/larp-amd), which i
   - **#835** — upstream CPU/GPU/audio/format backports
 - Includes the `hoist_loops` fix for the descriptor/view-heap page fault (`0x887A0006`) found while testing #833 on the RX 9070 XT.
 - Includes the Lucia makeup fix from larpcity/larp **#3260 + #3261** (compact MRT export routing and bounded scalar table reads); Strawberry Latte and Blackberry Crimson now render naturally on RX 9070 XT.
+- **v1.2 release:** [larp-rx v1.2](https://github.com/Nevrche/larp-RX/releases/tag/v1.2) — v1.1 plus larpcity/larp **PR #768**: the new LarpCity F10 menu and DualSense input layer. Verified in game on the RX 9070 XT (F10 menu, PS5 controller triggers, keyboard, first person, FSR frame generation at 2x, no crashes).
 - **v1.1 release:** [larp-rx v1.1](https://github.com/Nevrche/larp-RX/releases/tag/v1.1) — full 4.6.1-based package with the v1 stack and the Lucia makeup fix.
 - **v1 release:** [larp-rx v1](https://github.com/Nevrche/larp-RX/releases/tag/v1) — original stack release.
 - Base-to-stack diff summary: [STACK-DIFF.md](https://github.com/Nevrche/larp-RX/blob/main/STACK-DIFF.md).
@@ -34,7 +35,7 @@ Tested on RX 9070 XT 16 GB, Ryzen 7 7800X3D, 32 GB, Adrenalin 32.0.32029.2010, W
 
 Vs base: **+23.1% mean fps, -18.6% median frame time**. Vs #787: about +2% fps / -1% frame time. No device removal in the tested runs.
 
-The benchmark table is from the pre-fix 75fdf3 stack; the makeup fix changes shader translation only.
+The benchmark table is from the pre-fix 75fdf3 stack; the makeup fix changes shader translation only. v1.2 adds PR #768's input/menu layer; its shader set is unchanged from v1.1.
 
 ---
 
