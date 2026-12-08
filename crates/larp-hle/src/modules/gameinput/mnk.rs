@@ -309,8 +309,8 @@ fn key(name: &str) -> Option<u8> {
             .filter(|v| *v > 0 && *v < 255);
     }
     Some(match name.as_str() {
-        // The mouse buttons are the seat's (see the module); the wheel is not
-        // read. Both are accepted so Darner's file loads as it is.
+        // Mouse 1-3 are the seat's (see the module); Mouse 4 and 5 are read
+        // with the keys, the wheel as one press a notch (`wheel_key`).
         "MOUSE1" => 1,
         "MOUSE2" => 2,
         "MOUSE3" => 4,
@@ -861,11 +861,27 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
-    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
+    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open() || crate::mapmouse::is_map_active();
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
     let seat = mousehook::vehicle_seat();
     let k = stand_in_pad(keys, seat);
-    let m = mouse_pad(seat);
+    let mut m = mouse_pad(seat);
+    // The world map with the mouse (`crate::mapmouse`): its clicks are the
+    // map's own presses, not the seat's buttons.
+    if !mouse_captured() && crate::mapmouse::is_map_active() {
+        let map = crate::mapmouse::pad();
+        for (on, bit) in [(map.a, A), (map.b, B), (map.x, X), (map.left_shoulder, LEFT_SHOULDER), (map.right_shoulder, RIGHT_SHOULDER)] {
+            if on {
+                m.buttons |= bit;
+            }
+        }
+        if map.left_trigger {
+            m.left_trigger = 1.0;
+        }
+        if map.right_trigger {
+            m.right_trigger = 1.0;
+        }
+    }
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {
         buttons: k.buttons | m.buttons,
@@ -924,5 +940,109 @@ mod tests {
         assert_eq!((on_foot.left_y, on_foot.right_trigger), (1.0, 0.0));
         let driving = stand_in_pad(&w, VehicleSeat::Driver);
         assert_eq!((driving.left_y, driving.right_trigger), (0.0, 1.0));
+    }
+}
+
+// The mouse wheel as keys `WheelUp` and `WheelDown` of `bindings.ini`
+// (from ReVIctory's `VICTORY_WHEEL_DPAD`; `LARP_WHEEL_KEYS=0` turns it off).
+// On the world map the wheel zooms instead (`crate::mapmouse`).
+
+const KEY_WHEEL_UP: u8 = 0x0E;
+const KEY_WHEEL_DOWN: u8 = 0x0F;
+static WHEEL_MOVED: AtomicI32 = AtomicI32::new(0);
+static WHEEL_KEYS: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_WHEEL_KEYS", "0"));
+
+/// The title's window was sent a turn of the mouse wheel (`WM_MOUSEWHEEL`), not on the map.
+pub(crate) fn wheel_moved(delta: i16) {
+    WHEEL_MOVED.fetch_add(i32::from(delta), Ordering::Relaxed);
+}
+
+/// Each notch of the wheel becomes one press of its key: held for
+/// [`WheelPresses::HOLD`], then let go for [`WheelPresses::GAP`], so a title
+/// that reads its input once a frame sees every press and every release.
+#[derive(Default)]
+struct WheelPresses {
+    /// Movement not yet a whole notch.
+    rest: i32,
+    /// Notches waiting for their press: up positive.
+    waiting: i32,
+    /// The key held and since when.
+    held: Option<(u8, Instant)>,
+    /// When the last press was let go.
+    released: Option<Instant>,
+}
+
+impl WheelPresses {
+    const NOTCH: i32 = 120;
+    const HOLD: std::time::Duration = std::time::Duration::from_millis(100);
+    const GAP: std::time::Duration = std::time::Duration::from_millis(70);
+    /// Presses kept waiting at most: a fast spin does not run on for seconds.
+    const MOST_WAITING: i32 = 3;
+
+    /// Adds `moved` (wheel units) and gives the wheel key held now, if any.
+    fn step(&mut self, moved: i32, now: Instant) -> Option<u8> {
+        if moved != 0 {
+            // A turn the other way drops what was left of the last one.
+            if self.rest.signum() * moved.signum() < 0 || self.waiting.signum() * moved.signum() < 0 {
+                self.rest = 0;
+                self.waiting = 0;
+            }
+            self.rest += moved;
+            let notches = self.rest / Self::NOTCH;
+            self.rest -= notches * Self::NOTCH;
+            self.waiting = (self.waiting + notches).clamp(-Self::MOST_WAITING, Self::MOST_WAITING);
+        }
+        if let Some((key, since)) = self.held {
+            if now.duration_since(since) < Self::HOLD {
+                return Some(key);
+            }
+            self.held = None;
+            self.released = Some(now);
+            return None;
+        }
+        if self.released.is_some_and(|at| now.duration_since(at) < Self::GAP) || self.waiting == 0 {
+            return None;
+        }
+        let key = if self.waiting > 0 { KEY_WHEEL_UP } else { KEY_WHEEL_DOWN };
+        self.waiting -= self.waiting.signum();
+        self.held = Some((key, now));
+        Some(key)
+    }
+}
+
+/// The wheel key held now, with mouse and keyboard on; `focused`: the
+/// title's window has the keyboard (turns are dropped otherwise).
+pub(crate) fn wheel_key(focused: bool) -> Option<u8> {
+    static PRESSES: LazyLock<Mutex<WheelPresses>> = LazyLock::new(Mutex::default);
+    let moved = WHEEL_MOVED.swap(0, Ordering::Relaxed);
+    if !enabled() || !*WHEEL_KEYS {
+        return None;
+    }
+    let mut presses = lock(&PRESSES);
+    if !focused {
+        *presses = WheelPresses::default();
+        return None;
+    }
+    presses.step(moved, Instant::now())
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    #[test]
+    fn one_notch_is_one_press_of_its_key() {
+        let t = Instant::now();
+        let mut w = WheelPresses::default();
+        assert_eq!(w.step(120, t), Some(KEY_WHEEL_UP));
+        assert_eq!(w.step(0, t + std::time::Duration::from_millis(50)), Some(KEY_WHEEL_UP));
+        assert_eq!(w.step(0, t + std::time::Duration::from_millis(120)), None);
+        assert_eq!(w.step(-240, t + std::time::Duration::from_millis(200)), Some(KEY_WHEEL_DOWN));
+    }
+
+    #[test]
+    fn wheel_names_are_keys() {
+        assert_eq!(key("WheelUp"), Some(KEY_WHEEL_UP));
+        assert_eq!(key("WheelDown"), Some(KEY_WHEEL_DOWN));
     }
 }

@@ -31,6 +31,7 @@ macro_rules! assert_layout {
 pub mod firstperson;
 mod host;
 pub mod modules;
+pub mod mapmouse;
 pub mod mousehook;
 mod registry;
 pub mod rainrange;
