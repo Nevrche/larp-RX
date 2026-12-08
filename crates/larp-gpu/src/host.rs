@@ -13499,13 +13499,10 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
-        // Present no larger than the monitor (`present_max`, `present_size`): the console
-        // build's interface plane is 3840x2160 whatever mode it is given, so on a 1080p panel
-        // the swap chain was made at 4K and the desktop downscaled every frame. A picture
-        // bigger than the monitor is drawn into a swap chain of the monitor's size through
-        // `planes`' stretch sampler - the path below for a picture and a buffer of different
-        // sizes - instead of copied 1:1 into a 4K back buffer.
+        // The chosen output size, not the biggest plane: a 3840x2160 interface plane
+        // must not make a 5120x1440 output 5120x2160 (`output_mode`).
+        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|plane| (plane.2, plane.3)));
+        // Present no larger than the monitor (`present_max`, `present_size`).
         let (width, height) = present_size((width, height), present_max());
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.

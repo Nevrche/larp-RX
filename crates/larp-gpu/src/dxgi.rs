@@ -228,7 +228,7 @@ const _: () = assert!(size_of::<Mode>() == 32);
 pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = host_display_size().unwrap_or((3840, 2160));
+        let size = larp_core::NATIVE_OUTPUT.get().copied().or_else(host_display_size).unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })
