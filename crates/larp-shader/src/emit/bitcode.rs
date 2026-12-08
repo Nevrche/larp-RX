@@ -17,6 +17,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -97,6 +98,7 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
     Bitcast = 11,
 }
 
@@ -208,6 +210,9 @@ enum MdDef {
 
 #[derive(Default, Clone)]
 pub(crate) struct Module {
+    /// Bounds established by the host's descriptor ABI. These facts apply
+    /// only to the SSA results explicitly recorded by the lowering.
+    host_bounds: HashMap<V, u32>,
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
@@ -239,6 +244,9 @@ impl Module {
     }
     pub fn int(&mut self, bits: u32) -> Ty {
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         self.ty(TypeDef::Float)
@@ -318,6 +326,55 @@ impl Module {
             })
             .collect();
         self.constant(ty, Const::Aggregate(ids))
+    }
+
+    pub(super) fn host_u32_bound(&mut self, value: V, maximum: u32) {
+        if let V::Inst(_) = value {
+            self.host_bounds
+                .entry(value)
+                .and_modify(|v| *v = (*v).min(maximum))
+                .or_insert(maximum);
+        }
+    }
+
+    /// Inclusive unsigned bound for a dword offset. Limit the walk through
+    /// the expression tree, and take the full range where arithmetic may wrap.
+    pub(super) fn u32_upper_bound(&self, value: V, depth: u8) -> u32 {
+        if let Some(k) = self.int_value(value) {
+            return k as u32;
+        }
+        let V::Inst(i) = value else { return u32::MAX };
+        if let Some(&known) = self.host_bounds.get(&value) {
+            return known;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let bound = |v| self.u32_upper_bound(v, depth - 1);
+        let literal = |v| self.int_value(v).map(|k| k as u32);
+        match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (*a, *b);
+                match op {
+                    Bin::LShr => literal(b).filter(|&s| s < 32).map_or(u32::MAX, |s| bound(a) >> s),
+                    Bin::Shl => literal(b).filter(|&s| s < 32).map_or(u32::MAX, |s| bound(a).saturating_mul(1 << s)),
+                    Bin::And => literal(b).or_else(|| literal(a)).unwrap_or(u32::MAX),
+                    Bin::Add => bound(a).saturating_add(bound(b)),
+                    Bin::Mul => bound(a).saturating_mul(bound(b)),
+                    _ => u32::MAX,
+                }
+            }
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                && args.len() == 3 && literal(args[0]) == Some(40) => {
+                literal(args[2]).or_else(|| literal(args[1])).unwrap_or(u32::MAX)
+            }
+            Op::Select(_, yes, no) => bound(*yes).max(bound(*no)),
+            Op::Cast(Cast::ZExt, x) => match self.types[self.type_of(*x).0 as usize] {
+                TypeDef::Int(bits) if bits < 32 => (1 << bits) - 1,
+                _ => u32::MAX,
+            },
+            _ => u32::MAX,
+        }
     }
 
     /// The value of an integer constant; `None` for anything else.
@@ -969,6 +1026,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -998,7 +1056,12 @@ impl Module {
         w.record(
             3,
             &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+                if self.type_ids.contains_key(&TypeDef::Half) {
+                    // DXIL native low precision uses natural 8- and 16-bit alignment.
+                    "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+                } else {
+                    "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+                },
             ),
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
@@ -1458,6 +1521,35 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_bounds_keep_wrapping_offsets() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let x = m.undef(word);
+        let mask = m.i32(0xff);
+        let two = m.i32(2);
+        let bias = m.i32(12);
+        let byte = m.bin(b, Bin::And, x, mask);
+        let scaled = m.bin(b, Bin::Shl, byte, two);
+        let end = m.bin(b, Bin::Add, scaled, bias);
+        assert_eq!(m.u32_upper_bound(end, 5), 255 * 4 + 12);
+        let negative = m.i32(u32::MAX - 3);
+        let may_wrap = m.bin(b, Bin::Add, byte, negative);
+        let arbitrary = m.bin(b, Bin::Shl, x, two);
+        for unknown in [x, may_wrap, arbitrary] {
+            assert_eq!(m.u32_upper_bound(unknown, 5), u32::MAX);
+        }
+        assert_eq!(m.u32_upper_bound(end, 1), u32::MAX);
+        let shift = m.bin(b, Bin::Xor, x, mask);
+        m.host_u32_bound(shift, 128);
+        let sum = m.bin(b, Bin::Add, scaled, shift);
+        assert_eq!(m.u32_upper_bound(sum, 5), 255 * 4 + 128);
+        let product = m.bin(b, Bin::Mul, byte, shift);
+        assert_eq!(m.u32_upper_bound(product, 5), 255 * 128);
+
+    }
 
     fn make_module_with_discard() -> (Module, V) {
         let mut m = Module::default();

@@ -80,6 +80,7 @@ pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
+mod half_probe;
 pub mod hdr;
 pub mod hud_layout;
 mod output_mode;
