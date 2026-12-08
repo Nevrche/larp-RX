@@ -1284,6 +1284,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub dualsense: Option<DualSense>,
     pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -1990,6 +1991,35 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    dualsense: Some(DualSense {
+        single_slot_at: 0x619_4e18,
+        single_emitter: 0x41c_5e30,
+        dual_emitter: 0xc1_6170,
+        dual_table_at: 0x65b_4c68,
+        producer_call: DualSenseCall {
+            rva: 0xd1_ab6a,
+            bytes: [0xe8, 0xa1, 0x09, 0x00, 0x00],
+        },
+        producer: 0xd1_b510,
+        player_vehicle: 0x4dd_7540,
+        control_mode: 0x74_f3b0,
+        profile_chooser: 0xd1_bc90,
+        producer_gate: 0xd1_bab0,
+        source_find: 0xd1_b0b0,
+        source_get: 0xd1_b010,
+        component_12: 0x4ec_2d10,
+        component_17: 0x4e2_4670,
+        mix_output_step: Function {
+            rva: 0x4e5_9960,
+            entry: &[
+                0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xb1,
+                0xb0, 0x07, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        mix_manager_ptr_at: 0xa92_4088,
+        pad_haptics_id_at: 0xaa3_6944,
+    }),
     first_person: Some(FirstPerson {
         text_lookup: Function {
             rva: 0x375_80d0,
@@ -2081,6 +2111,61 @@ pub struct FirstPerson {
     pub pitch_offset: usize,
 }
 
+/// A 5-byte relative call (E8 rel32) replaced in place for PS5 controller hooks.
+#[derive(Debug, Clone, Copy)]
+pub struct DualSenseCall {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+impl DualSenseCall {
+    /// Absolute RVA targeted by this E8 rel32 call instruction.
+    pub const fn target(&self) -> usize {
+        let disp = i32::from_le_bytes([self.bytes[1], self.bytes[2], self.bytes[3], self.bytes[4]]);
+        (self.rva + 5).wrapping_add_signed(disp as isize)
+    }
+}
+
+/// PS5 DualSense motor rumble split curve, R2 vehicle throttle notch, and
+/// PadHaptics submix actuator streaming (ported from ReVIctory).
+#[derive(Debug, Clone, Copy)]
+pub struct DualSense {
+    /// Vtable slot holding the Xbox single-strength rumble emitter.
+    pub single_slot_at: usize,
+    /// Expected Xbox single-strength rumble emitter RVA ( x1441c5e30).
+    pub single_emitter: usize,
+    /// Two-motor rumble emitter RVA ( x140c16170).
+    pub dual_emitter: usize,
+    /// Two-motor emitter vtable RVA ( x1465b4c68).
+    pub dual_table_at: usize,
+    /// Call site invoking the vehicle trigger producer ( x140d1ab6a).
+    pub producer_call: DualSenseCall,
+    /// Vehicle trigger producer RVA ( x140d1b510).
+    pub producer: usize,
+    /// Player vehicle lookup helper ( x144dd7540).
+    pub player_vehicle: usize,
+    /// Control mode query helper ( x14074f3b0).
+    pub control_mode: usize,
+    /// Vehicle trigger profile chooser ( x140d1bc90).
+    pub profile_chooser: usize,
+    /// Vehicle trigger producer gate ( x140d1bab0).
+    pub producer_gate: usize,
+    /// Trigger source registry lookup ( x140d1b0b0).
+    pub source_find: usize,
+    /// Trigger source registry handle dereference ( x140d1b010).
+    pub source_get: usize,
+    /// Vehicle component 12 lookup ( x144ec2d10).
+    pub component_12: usize,
+    /// Vehicle component 17 lookup ( x144e24670).
+    pub component_17: usize,
+    /// Mixer per-group output step ( x144e59960).
+    pub mix_output_step: Function,
+    /// Global mix group manager pointer ( x14a924088).
+    pub mix_manager_ptr_at: usize,
+    /// Global PadHaptics group ID (u16,  x14aa36944).
+    pub pad_haptics_id_at: usize,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2093,7 +2178,16 @@ mod tests {
     /// The early return's `je` is retargeted from the plain epilogue to the
     /// unlocking exit, and nothing else about the instruction changes.
     #[test]
-    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+    fn dualsense_call_sites_reach_their_targets() {
+    for h in HOOKS {
+        let Some(ds) = h.dualsense else { continue };
+        assert_eq!(ds.producer_call.bytes[0], 0xE8);
+        assert_eq!(ds.producer_call.target(), ds.producer);
+    }
+}
+
+#[test]
+fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
         for h in HOOKS {
             let Some(p) = h.audio_mix_unlock else { continue };
             let next = p.rva as i64 + 6;

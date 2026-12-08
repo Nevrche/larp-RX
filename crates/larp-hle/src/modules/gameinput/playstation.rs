@@ -113,10 +113,27 @@ pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         matches!(
             std::env::var("LARP_DS_TRIGGERS").as_deref(),
-            Ok("1" | "2" | "3")
+            Ok("1" | "2" | "3") | _ if std::env::var("LARP_PS5_EFFECTS").as_deref() == Ok("1")
         )
     });
     *ENABLED
+}
+
+pub(super) fn dualshock_lightbar_enabled() -> bool {
+    static DS4_LB: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        enabled()
+            || configured_lightbar().is_some()
+            || std::env::var("LARP_DUALSHOCK").as_deref() == Ok("1")
+    });
+    *DS4_LB
+}
+
+#[cfg(windows)]
+fn effects_log_enabled() -> bool {
+    static LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_PAD_EFFECTS_LOG").as_deref() == Ok("1")
+    });
+    *LOG
 }
 
 fn trigger_mode_override() -> Option<&'static str> {
@@ -421,7 +438,7 @@ pub(super) fn install_hook() {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
-    if !enabled() {
+    if !enabled() && !dualshock_lightbar_enabled() {
         return;
     }
     let Some(base) = crate::runtime::main_image() else {
@@ -465,6 +482,27 @@ pub(super) fn install_hook() {
 
 #[cfg(windows)]
 static ORIGINAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_PAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
+#[cfg(windows)]
+static SEEN_EFFECTS: std::sync::Mutex<Option<std::collections::HashSet<(i32, u32, [u8; 16])>>> =
+    std::sync::Mutex::new(None);
+
+/// Player-one default blue when the title resets the light bar (`ty == 2`, `target == 4`).
+const LIGHTBAR_PLAYER_ONE: [u8; 3] = [0, 0, 64];
+
+pub(super) fn active_pad() -> usize {
+    LAST_PAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn desired_lightbar() -> Option<[u8; 3]> {
+    if let Some(static_rgb) = configured_lightbar() {
+        return Some(static_rgb);
+    }
+    *TITLE_LIGHTBAR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn apply_hook(
@@ -472,7 +510,10 @@ unsafe extern "system" fn apply_hook(
     list: *const std::ffi::c_void,
 ) -> u8 {
     use std::sync::atomic::Ordering;
-    let original = ORIGINAL.load(Ordering::Acquire);
+    if !pad.is_null() {
+    LAST_PAD.store(pad as usize, Ordering::Relaxed);
+}
+let original = ORIGINAL.load(Ordering::Acquire);
     if original == 0 {
         return 0;
     }
@@ -513,6 +554,8 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
     let mut found = empty;
+let mut lightbar_update: Option<[u8; 3]> = None;
+let log_effects = effects_log_enabled();
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -537,6 +580,43 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let ty = unsafe { getter(object) };
         // SAFETY: the object has a subtype and parameters at these offsets.
         let subtype = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
+if log_effects {
+    let mut raw = [0u8; 16];
+    // SAFETY: effect objects carry at least 16 parameter bytes at +0x10.
+    unsafe {
+        std::ptr::copy_nonoverlapping((object as *const u8).add(0x10), raw.as_mut_ptr(), 16);
+    }
+    let mut seen = SEEN_EFFECTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert((ty, subtype, raw))
+    {
+        tracing::info!(
+            kind = ty,
+            target = subtype,
+            params = format_args!("{raw:02x?}"),
+            "pad effect"
+        );
+    }
+}
+if subtype == 4 {
+    match ty {
+        1 => {
+            let rgb = unsafe {
+                let p = (object as *const u8).add(0x10);
+                [*p, *p.add(1), *p.add(2)]
+            };
+            lightbar_update = Some(rgb);
+        }
+        2 => {
+            lightbar_update = Some(LIGHTBAR_PLAYER_ONE);
+        }
+        _ => {}
+    }
+    continue;
+}
         let params = unsafe {
             let p = (object as *const u8).add(0x10);
             [
@@ -557,11 +637,18 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         if built[0] == 0 {
             continue;
         }
-        if subtype == 0 {
-            found.left = built;
-        } else {
-            found.right = built;
+        match (ty, subtype) {
+            (0 | 10, 0) | (_, 2) => found.left = built,
+            (0 | 10, 1) | (_, 3) => found.right = built,
+            (_, 0) => found.left = built,
+            (_, 1) => found.right = built,
+            _ => {}
         }
+    }
+    if let Some(rgb) = lightbar_update {
+        *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rgb);
     }
     *HOOKED
         .lock()
@@ -751,7 +838,13 @@ pub(super) fn rumble_report_with_lightbar(
     // that carry an effect. DualShock 4: the motors only (not the light bar).
     r[common] = match pad {
         Sony::DualSense => 0x03,
-        Sony::DualShock4 => 0x01,
+        Sony::DualShock4 => {
+    if lightbar.is_some() {
+        0x03
+    } else {
+        0x01
+    }
+}
     };
     let motors = match pad {
         Sony::DualSense => common + 2,
@@ -759,7 +852,15 @@ pub(super) fn rumble_report_with_lightbar(
     };
     r[motors] = high;
     r[motors + 1] = low;
-    if pad == Sony::DualSense {
+    if pad == Sony::DualShock4
+    && let Some([red, green, blue]) = lightbar
+    && r.len() > common + 7
+{
+    r[common + 5] = red;
+    r[common + 6] = green;
+    r[common + 7] = blue;
+}
+if pad == Sony::DualSense {
         if triggers.right[0] != 0 {
             r[common] |= 0x04;
             r[common + 10..common + 21].copy_from_slice(&triggers.right);
@@ -918,7 +1019,7 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        DONGLE, PadState, SONY, Sony, Triggers, configured_lightbar, dongle_empty, mac, parse,
+        DONGLE, LIGHTBAR_PLAYER_ONE, PadState, SONY, Sony, Triggers, desired_lightbar, dongle_empty, dualshock_lightbar_enabled, enabled, mac, parse,
         resolve_trigger_transition, rumble_report_with_lightbar, serial_mac, triggers,
     };
 
@@ -1245,15 +1346,23 @@ mod host {
         // motors are still) and the ones the title wants.
         let (mut sent, mut wanted) = ((0, 0), (0, 0));
         let mut sent_triggers = Triggers::default();
-        let lightbar = configured_lightbar();
-        let mut sent_lightbar = false;
+        let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
         let why = 'pad: loop {
             if event.is_null() {
                 break 'pad "no event";
             }
-            let wanted_triggers = triggers();
-            let need_lightbar = lightbar.is_some() && !sent_lightbar;
+            let wanted_triggers = if enabled() { triggers() } else { Triggers::default() };
+            let allow_lightbar = match kind {
+                Sony::DualSense => enabled() || desired_lightbar().is_some(),
+                Sony::DualShock4 => dualshock_lightbar_enabled(),
+            };
+            let wanted_lightbar = if allow_lightbar {
+                desired_lightbar().or(Some(LIGHTBAR_PLAYER_ONE))
+            } else {
+                None
+            };
+            let need_lightbar = wanted_lightbar.is_some() && wanted_lightbar != sent_lightbar;
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
@@ -1261,7 +1370,7 @@ mod host {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
                 sent = wanted;
                 sent_triggers = wanted_triggers;
-                sent_lightbar = true;
+                sent_lightbar = wanted_lightbar;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1269,7 +1378,7 @@ mod host {
                     wanted.0,
                     wanted.1,
                     outgoing_triggers,
-                    lightbar,
+                    wanted_lightbar,
                 );
                 if !write(handle, wrote, &report) && !write_failed {
                     write_failed = true;
@@ -1872,7 +1981,34 @@ mod tests {
     }
 
     #[test]
-    fn sony_pads_are_known_by_vendor_and_product() {
+    fn dualshock4_reports_carry_lightbar() {
+    let usb = rumble_report_with_lightbar(
+        Sony::DualShock4,
+        false,
+        32,
+        0,
+        0,
+        Triggers::default(),
+        Some([0x12, 0x34, 0x56]),
+    );
+    assert_eq!(usb[1], 0x03);
+    assert_eq!(&usb[6..9], &[0x12, 0x34, 0x56]);
+
+    let bt = rumble_report_with_lightbar(
+        Sony::DualShock4,
+        true,
+        547,
+        0,
+        0,
+        Triggers::default(),
+        Some([0xAA, 0xBB, 0xCC]),
+    );
+    assert_eq!(bt[3], 0x03);
+    assert_eq!(&bt[8..11], &[0xAA, 0xBB, 0xCC]);
+}
+
+#[test]
+fn sony_pads_are_known_by_vendor_and_product() {
         assert_eq!(Sony::of(0x054C, 0x0CE6), Some(Sony::DualSense));
         assert_eq!(Sony::of(0x054C, 0x0DF2), Some(Sony::DualSense));
         assert_eq!(Sony::of(0x054C, 0x05C4), Some(Sony::DualShock4));

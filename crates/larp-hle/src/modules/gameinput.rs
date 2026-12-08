@@ -78,6 +78,17 @@ pub mod prompt_keys {
 }
 
 /// The documented errors.
+/// Whether PS5 DualSense hardware effects (`LARP_DS_TRIGGERS=1|2|3` or `LARP_PS5_EFFECTS=1`) are active.
+pub fn dualsense_effects_enabled() -> bool {
+    playstation::enabled()
+}
+
+/// The most recent title `pad` object pointer passed to `apply_hook` (for `pad + 0x4c` R2 trigger readout).
+pub fn active_pad() -> usize {
+    playstation::active_pad()
+}
+
+/// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
 pub const READING_NOT_FOUND: HRESULT = 0x838A_0003_u32 as i32;
