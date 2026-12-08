@@ -857,7 +857,16 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_inner().0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_module(self) -> (Vec<u8>, super::bitcode::Module) {
+        self.finish_inner()
+    }
+
+    fn finish_inner(mut self) -> (Vec<u8>, super::bitcode::Module) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1271,7 +1280,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), self.m)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
