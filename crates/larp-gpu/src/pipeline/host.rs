@@ -697,12 +697,11 @@ impl HostPipeline {
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
+                            // Data volatile: a title root view can point into a shadow
+                            // buffer a UAV writes, and the bind is not sent again when the
+                            // address is unchanged (Copilot, #787).
                             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | if uav {
-                                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
-                                } else {
-                                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                                },
+                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
@@ -726,11 +725,9 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: if uav || larp_shader::emit::sites::is_rtas_slot(slot) {
-                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
-                                } else {
-                                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
-                                },
+                                // Volatile for the reason above: a write through a UAV can
+                                // land between the set and the draw (Copilot, #787).
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                             },
                         },
                         ShaderVisibility: visibility,
