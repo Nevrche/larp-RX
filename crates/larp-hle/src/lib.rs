@@ -32,6 +32,7 @@ pub mod firstperson;
 mod host;
 pub mod iconswap;
 pub mod modules;
+pub mod mapmouse;
 pub mod mousehook;
 mod registry;
 pub mod rainrange;

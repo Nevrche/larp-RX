@@ -1621,14 +1621,30 @@ mod host {
     pub(super) fn keys() -> Vec<KeyState> {
         let mut down = Vec::new();
         if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
+            // Left/right modifier keys only, as devices report them. Mouse 4
+            // and 5 (0x05, 0x06) are read so bindings.ini can bind them
+            // (LARP_MOUSE_SIDE_KEYS=0: not read); the other mouse buttons
+            // (0x01-0x04) stay the seat's.
+            let side: &[u8] = if std::env::var("LARP_MOUSE_SIDE_KEYS").is_ok_and(|v| v == "0") {
+                &[]
+            } else {
+                &[0x05, 0x06]
+            };
+            let held: Vec<u8> = side
+                .iter()
+                .copied()
+                .chain(0x08..=0xFE_u8)
                 .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
             down.extend(held);
+        }
+        // The mouse wheel as `WheelUp` / `WheelDown` (`super::mnk::wheel_key`).
+        if let Some(vk) = super::mnk::wheel_key(focused()) {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
         }
         down.into_iter()
             .map(|vk| KeyState {

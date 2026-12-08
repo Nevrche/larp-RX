@@ -309,8 +309,8 @@ fn key(name: &str) -> Option<u8> {
             .filter(|v| *v > 0 && *v < 255);
     }
     Some(match name.as_str() {
-        // The mouse buttons are the seat's (see the module); the wheel is not
-        // read. Both are accepted so Darner's file loads as it is.
+        // Mouse 1-3 are the seat's (see the module); Mouse 4 and 5 are read
+        // with the keys, the wheel as one press a notch (`wheel_key`).
         "MOUSE1" => 1,
         "MOUSE2" => 2,
         "MOUSE3" => 4,
@@ -319,6 +319,7 @@ fn key(name: &str) -> Option<u8> {
         "WHEELUP" => 0x0E,
         "WHEELDOWN" => 0x0F,
         "BACKSPACE" => 8,
+        "CAPSLOCK" => 0x14,
         "TAB" => 9,
         "ENTER" => 13,
         "SHIFT" => 16,
@@ -719,7 +720,15 @@ pub(crate) fn on_raw_input(lparam: isize) {
 
 /// Keeps the cursor inside the window's client area (1 px in).
 pub(crate) fn refresh_cursor_clip(hwnd: HWND) {
-    if !mouse_captured() || hwnd.is_null() {
+    if !mouse_captured() && !CONFINED.load(Ordering::Relaxed) {
+        return;
+    }
+    clip_to_client(hwnd);
+}
+
+/// Keeps the cursor inside `hwnd`'s client area (1 px in).
+fn clip_to_client(hwnd: HWND) {
+    if hwnd.is_null() {
         return;
     }
     let mut rect = RECT::default();
@@ -870,7 +879,25 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
         }
     }
     if !mouse_captured() {
+        lock(&STICK).0.reset();
         return pad;
+    }
+    // The mouse as the right stick where the camera hook does not take it
+    // (lockpicking, carjacking, the wardrobe, other close-ups): the title
+    // asked for no camera look lately, or the shop menu is up.
+    if !wheel {
+        let mut st = lock(&STICK);
+        if stick_mode() {
+            let now = Instant::now();
+            let dt = st.1.map_or(std::time::Duration::from_millis(16), |at| now.duration_since(at));
+            st.1 = Some(now);
+            let (dx, dy) = (RAW_DX.swap(0, Ordering::AcqRel), RAW_DY.swap(0, Ordering::AcqRel));
+            let (x, y) = st.0.step(dx, dy, dt, *STICK_SENS, mouse_invert_y());
+            (pad.right_x, pad.right_y) = (x, y);
+        } else {
+            st.0.reset();
+            st.1 = None;
+        }
     }
     let held = LATCHED.load(Ordering::Relaxed) & !SWALLOWED.load(Ordering::Relaxed);
     let (lmb, rmb, mmb) = (held & 1 << 1 != 0, held & 1 << 2 != 0, held & 1 << 4 != 0);
@@ -896,11 +923,61 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
 /// One poll's stand-in pad from the keys and the mouse; also takes the mouse
 /// or lets it go for what is on the screen.
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
-    let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
-    apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
+    let cause = mousehook::menu_or_paused_cause();
+    // The shop menu (clothes, the wardrobe) turns the character with the
+    // right stick: the mouse stays captured there and is the right stick
+    // (`LARP_SHOP_MOUSE_LOOK=0`: let go, as on other menus). A wheel the title
+    // shows while it pauses (the car's trunk) keeps it as well.
+    let shop = cause == Some("hud_shop_menu") && *SHOP_LOOK;
+    SHOP_OPEN.store(shop, Ordering::Relaxed);
+    let wheel = mousehook::is_radial_wheel_active();
+    let map = crate::mapmouse::is_map_active();
+    {
+        // What the mouse does, in the log when it changes (wheel, stick, camera).
+        static WAS: AtomicU32 = AtomicU32::new(u32::MAX);
+        let state = u32::from(wheel) | u32::from(stick_mode()) << 1 | u32::from(shop) << 2 | u32::from(map) << 3;
+        if WAS.swap(state, Ordering::Relaxed) != state {
+            tracing::info!(
+                wheel,
+                stick = stick_mode(),
+                shop,
+                map,
+                cause = cause.unwrap_or("none"),
+                captured = mouse_captured(),
+                look_idle_ms = now_us().saturating_sub(LOOK_ASKED_US.load(Ordering::Relaxed)) / 1000,
+                "mouse and keyboard: mouse use"
+            );
+        }
+    }
+    let in_menu = (cause.is_some() && !shop && !wheel) || crate::settings::is_open() || map;
+    let wants = USER_WANTS.load(Ordering::Relaxed);
+    let focus = focused();
+    apply_capture(wants && focus && !in_menu);
+    // Let go on a menu or the map, the cursor still stays inside the window
+    // (a second monitor) unless F6 freed it (`LARP_CONFINE_CURSOR=0`: free).
+    confine_cursor(wants && focus && !mouse_captured() && *CONFINE);
     let seat = mousehook::vehicle_seat();
     let k = stand_in_pad(keys, seat);
-    let m = mouse_pad(seat);
+    let mut m = mouse_pad(seat);
+    // The world map with the mouse (`crate::mapmouse`): its clicks are the
+    // map's own presses, not the seat's buttons.
+    if !mouse_captured() && crate::mapmouse::is_map_active() {
+        let map = crate::mapmouse::pad();
+        // The middle button is R3 there (the map's 2D / 3D view, as the
+        // player's build had it; `LARP_MAP_MIDDLE=x`: X, the map's own pin).
+        let middle = if *MAP_MIDDLE_X { X } else { RIGHT_STICK };
+        for (on, bit) in [(map.a, A), (map.b, B), (map.x, middle), (map.left_shoulder, LEFT_SHOULDER), (map.right_shoulder, RIGHT_SHOULDER)] {
+            if on {
+                m.buttons |= bit;
+            }
+        }
+        if map.left_trigger {
+            m.left_trigger = 1.0;
+        }
+        if map.right_trigger {
+            m.right_trigger = 1.0;
+        }
+    }
     let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
     PadState {
         buttons: k.buttons | m.buttons,
@@ -983,3 +1060,229 @@ mod tests {
         assert_eq!(keys(&drive, PadControl::A), keys(&foot, PadControl::A));
     }
 }
+
+// The mouse wheel as keys `WheelUp` and `WheelDown` of `bindings.ini`
+// (from ReVIctory's `VICTORY_WHEEL_DPAD`; `LARP_WHEEL_KEYS=0` turns it off).
+// On the world map the wheel zooms instead (`crate::mapmouse`).
+
+const KEY_WHEEL_UP: u8 = 0x0E;
+const KEY_WHEEL_DOWN: u8 = 0x0F;
+static WHEEL_MOVED: AtomicI32 = AtomicI32::new(0);
+static WHEEL_KEYS: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_WHEEL_KEYS", "0"));
+
+/// The title's window was sent a turn of the mouse wheel (`WM_MOUSEWHEEL`), not on the map.
+pub(crate) fn wheel_moved(delta: i16) {
+    WHEEL_MOVED.fetch_add(i32::from(delta), Ordering::Relaxed);
+}
+
+/// Each notch of the wheel becomes one press of its key: held for
+/// [`WheelPresses::HOLD`], then let go for [`WheelPresses::GAP`], so a title
+/// that reads its input once a frame sees every press and every release.
+#[derive(Default)]
+struct WheelPresses {
+    /// Movement not yet a whole notch.
+    rest: i32,
+    /// Notches waiting for their press: up positive.
+    waiting: i32,
+    /// The key held and since when.
+    held: Option<(u8, Instant)>,
+    /// When the last press was let go.
+    released: Option<Instant>,
+}
+
+impl WheelPresses {
+    const NOTCH: i32 = 120;
+    const HOLD: std::time::Duration = std::time::Duration::from_millis(100);
+    const GAP: std::time::Duration = std::time::Duration::from_millis(70);
+    /// Presses kept waiting at most: a fast spin does not run on for seconds.
+    const MOST_WAITING: i32 = 3;
+
+    /// Adds `moved` (wheel units) and gives the wheel key held now, if any.
+    fn step(&mut self, moved: i32, now: Instant) -> Option<u8> {
+        if moved != 0 {
+            // A turn the other way drops what was left of the last one.
+            if self.rest.signum() * moved.signum() < 0 || self.waiting.signum() * moved.signum() < 0 {
+                self.rest = 0;
+                self.waiting = 0;
+            }
+            self.rest += moved;
+            let notches = self.rest / Self::NOTCH;
+            self.rest -= notches * Self::NOTCH;
+            self.waiting = (self.waiting + notches).clamp(-Self::MOST_WAITING, Self::MOST_WAITING);
+        }
+        if let Some((key, since)) = self.held {
+            if now.duration_since(since) < Self::HOLD {
+                return Some(key);
+            }
+            self.held = None;
+            self.released = Some(now);
+            return None;
+        }
+        if self.released.is_some_and(|at| now.duration_since(at) < Self::GAP) || self.waiting == 0 {
+            return None;
+        }
+        let key = if self.waiting > 0 { KEY_WHEEL_UP } else { KEY_WHEEL_DOWN };
+        self.waiting -= self.waiting.signum();
+        self.held = Some((key, now));
+        Some(key)
+    }
+}
+
+/// The wheel key held now, with mouse and keyboard on; `focused`: the
+/// title's window has the keyboard (turns are dropped otherwise).
+pub(crate) fn wheel_key(focused: bool) -> Option<u8> {
+    static PRESSES: LazyLock<Mutex<WheelPresses>> = LazyLock::new(Mutex::default);
+    let moved = WHEEL_MOVED.swap(0, Ordering::Relaxed);
+    if !enabled() || !*WHEEL_KEYS {
+        return None;
+    }
+    let mut presses = lock(&PRESSES);
+    if !focused {
+        *presses = WheelPresses::default();
+        return None;
+    }
+    presses.step(moved, Instant::now())
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    #[test]
+    fn one_notch_is_one_press_of_its_key() {
+        let t = Instant::now();
+        let mut w = WheelPresses::default();
+        assert_eq!(w.step(120, t), Some(KEY_WHEEL_UP));
+        assert_eq!(w.step(0, t + std::time::Duration::from_millis(50)), Some(KEY_WHEEL_UP));
+        assert_eq!(w.step(0, t + std::time::Duration::from_millis(120)), None);
+        assert_eq!(w.step(-240, t + std::time::Duration::from_millis(200)), Some(KEY_WHEEL_DOWN));
+    }
+
+    #[test]
+    fn wheel_names_are_keys() {
+        assert_eq!(key("WheelUp"), Some(KEY_WHEEL_UP));
+        assert_eq!(key("WheelDown"), Some(KEY_WHEEL_DOWN));
+    }
+}
+
+// Ported from ReVIctory's mouse handling for the menus and close-ups
+// (`VICTORY_SHOP_MOUSE_LOOK`, the mouse as the right stick where its camera
+// hook is not live, the cursor kept in the window).
+
+static SHOP_LOOK: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_SHOP_MOUSE_LOOK", "0"));
+static CONFINE: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_CONFINE_CURSOR", "0"));
+static STICK_ON: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_STICK_MOUSE", "0"));
+/// `LARP_STICK_MOUSE_SENS` (default 1): how far the mouse pushes the right stick.
+static STICK_SENS: LazyLock<f32> =
+    LazyLock::new(|| var_f32("LARP_STICK_MOUSE_SENS").filter(|v| *v > 0.0 && *v <= 20.0).unwrap_or(1.0));
+/// The shop menu is up and keeps the mouse ([`pad`]).
+static SHOP_OPEN: AtomicBool = AtomicBool::new(false);
+/// When the title last asked the camera hook for look input (µs, [`now_us`]).
+static LOOK_ASKED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The camera hook counts as live this long after the title last asked.
+const LOOK_LIVE_US: u64 = 100_000;
+/// The right stick's filter and the time of its last step.
+static STICK: Mutex<(StickFilter, Option<Instant>)> = Mutex::new((StickFilter { vx: 0.0, vy: 0.0 }, None));
+/// Whether the cursor is kept in the window while the mouse is let go.
+static CONFINED: AtomicBool = AtomicBool::new(false);
+
+/// The camera hook was asked for look input (`crate::mousehook`).
+pub(crate) fn note_look_asked() {
+    LOOK_ASKED_US.store(now_us(), Ordering::Relaxed);
+}
+
+/// The mouse is the right stick even while the title asks for camera look:
+/// the shop menu turns the character with the stick.
+pub(crate) fn stick_forced() -> bool {
+    *STICK_ON && SHOP_OPEN.load(Ordering::Relaxed)
+}
+
+/// Whether the captured mouse drives the right stick now.
+fn stick_mode() -> bool {
+    *STICK_ON
+        && (SHOP_OPEN.load(Ordering::Relaxed)
+            || now_us().saturating_sub(LOOK_ASKED_US.load(Ordering::Relaxed)) > LOOK_LIVE_US)
+}
+
+/// Mouse motion to a stick position: each count pushes the stick, which
+/// falls back to the middle with a 45 ms half-life (ReVIctory's `MouseLook`).
+struct StickFilter {
+    vx: f32,
+    vy: f32,
+}
+
+impl StickFilter {
+    const BASE_SENS: f32 = 0.022;
+    const HALF_LIFE_SECS: f32 = 0.045;
+    const DEADZONE: f32 = 0.015;
+
+    fn reset(&mut self) {
+        self.vx = 0.0;
+        self.vy = 0.0;
+    }
+
+    fn step(&mut self, dx: i32, dy: i32, dt: std::time::Duration, sens: f32, invert_y: bool) -> (f32, f32) {
+        let dt_secs = dt.as_secs_f32().clamp(0.001, 0.25);
+        let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
+        let scale = Self::BASE_SENS * sens;
+        let y_sign = if invert_y { 1.0 } else { -1.0 };
+        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
+        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
+        if dx == 0 && self.vx.abs() < Self::DEADZONE {
+            self.vx = 0.0;
+        }
+        if dy == 0 && self.vy.abs() < Self::DEADZONE {
+            self.vy = 0.0;
+        }
+        (self.vx, self.vy)
+    }
+}
+
+/// Whether the window shows no cursor: the mouse captured, or let go on a
+/// menu or the map but kept in the window (the title's menus and the map
+/// draw their own cursor, as in ReVIctory); shown with the F10 menu up and
+/// after F6.
+pub(crate) fn cursor_hidden() -> bool {
+    mouse_captured() || (CONFINED.load(Ordering::Relaxed) && !crate::settings::is_open())
+}
+
+/// Keeps the cursor inside the window's client area, hidden, while the mouse
+/// is let go on a menu or the map (`on`), or lets it out.
+fn confine_cursor(on: bool) {
+    let was = CONFINED.swap(on, Ordering::Relaxed);
+    let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
+    // The cursor's look follows: hidden while kept in, shown when let out.
+    static MENU_WAS: AtomicBool = AtomicBool::new(false);
+    let menu = crate::settings::is_open();
+    if was != on || MENU_WAS.swap(menu, Ordering::Relaxed) != menu {
+        notify_window_cursor(hwnd);
+    }
+    if on {
+        // Again now and then: Windows drops the clip on some window changes.
+        static LAST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_us();
+        if !was || now.saturating_sub(LAST_US.load(Ordering::Relaxed)) > 500_000 {
+            LAST_US.store(now, Ordering::Relaxed);
+            clip_to_client(hwnd);
+        }
+    } else if was && !mouse_captured() {
+        // SAFETY: lets the cursor go.
+        unsafe { wm::ClipCursor(std::ptr::null()) };
+    }
+}
+
+#[cfg(test)]
+mod stick_tests {
+    use super::*;
+
+    #[test]
+    fn the_mouse_pushes_the_stick_and_it_falls_back() {
+        let mut f = StickFilter { vx: 0.0, vy: 0.0 };
+        let (x, y) = f.step(20, -20, std::time::Duration::from_millis(16), 1.0, false);
+        assert!(x > 0.4 && y > 0.4, "{x} {y}");
+        let (x, _) = f.step(0, 0, std::time::Duration::from_millis(250), 1.0, false);
+        assert_eq!(x, 0.0);
+    }
+}
+
+static MAP_MIDDLE_X: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_MIDDLE", "x"));

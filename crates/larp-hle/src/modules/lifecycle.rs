@@ -171,6 +171,28 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
+    // The world map with the mouse (`crate::mapmouse`) sees the mouse's
+    // messages; the wheel zooms the map while it is open and is the
+    // `WheelUp` / `WheelDown` keys elsewhere. The title still gets them.
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    ) {
+        crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+    } else if message == wm::WM_KILLFOCUS {
+        crate::mapmouse::on_focus_lost();
+    }
+    if message == wm::WM_MOUSEWHEEL && !crate::mapmouse::is_map_active() {
+        mnk::wheel_moved((wparam >> 16) as u16 as i16);
+    }
     match message {
         wm::WM_INPUT if mnk::mouse_captured() => {
             mnk::on_raw_input(lparam);
@@ -179,7 +201,7 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
             // SAFETY: plain cursor calls on the window's thread.
             unsafe {
-                wm::SetCursor(if mnk::mouse_captured() {
+                wm::SetCursor(if mnk::cursor_hidden() {
                     std::ptr::null_mut()
                 } else {
                     wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
