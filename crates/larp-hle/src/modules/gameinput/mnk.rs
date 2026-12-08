@@ -897,6 +897,23 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     SHOP_OPEN.store(shop, Ordering::Relaxed);
     let wheel = mousehook::is_radial_wheel_active();
     let map = crate::mapmouse::is_map_active();
+    {
+        // What the mouse does, in the log when it changes (wheel, stick, camera).
+        static WAS: AtomicU32 = AtomicU32::new(u32::MAX);
+        let state = u32::from(wheel) | u32::from(stick_mode()) << 1 | u32::from(shop) << 2 | u32::from(map) << 3;
+        if WAS.swap(state, Ordering::Relaxed) != state {
+            tracing::info!(
+                wheel,
+                stick = stick_mode(),
+                shop,
+                map,
+                cause = cause.unwrap_or("none"),
+                captured = mouse_captured(),
+                look_idle_ms = now_us().saturating_sub(LOOK_ASKED_US.load(Ordering::Relaxed)) / 1000,
+                "mouse and keyboard: mouse use"
+            );
+        }
+    }
     let in_menu = (cause.is_some() && !shop && !wheel) || crate::settings::is_open() || map;
     let wants = USER_WANTS.load(Ordering::Relaxed);
     let focus = focused();
@@ -911,7 +928,10 @@ pub(super) fn pad(keys: &[KeyState]) -> PadState {
     // map's own presses, not the seat's buttons.
     if !mouse_captured() && crate::mapmouse::is_map_active() {
         let map = crate::mapmouse::pad();
-        for (on, bit) in [(map.a, A), (map.b, B), (map.x, X), (map.left_shoulder, LEFT_SHOULDER), (map.right_shoulder, RIGHT_SHOULDER)] {
+        // The middle button is R3 there (the map's 2D / 3D view, as the
+        // player's build had it; `LARP_MAP_MIDDLE=x`: X, the map's own pin).
+        let middle = if *MAP_MIDDLE_X { X } else { RIGHT_STICK };
+        for (on, bit) in [(map.a, A), (map.b, B), (map.x, middle), (map.left_shoulder, LEFT_SHOULDER), (map.right_shoulder, RIGHT_SHOULDER)] {
             if on {
                 m.buttons |= bit;
             }
@@ -1207,3 +1227,5 @@ mod stick_tests {
         assert_eq!(x, 0.0);
     }
 }
+
+static MAP_MIDDLE_X: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_MIDDLE", "x"));
