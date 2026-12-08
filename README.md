@@ -1,3 +1,41 @@
+# larp-RX
+
+A fork of [oopsmishap/larp-amd](https://github.com/oopsmishap/larp-amd), which is itself a fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd). It packages the author's combined `main` branch as a ready-to-play build for Radeon RX 9070 XT.
+
+## What this fork did
+
+- Built from `oopsmishap/larp-amd` main at `b75fdf3` (2026-12-08).
+- Contains the four split areas:
+  - **#832** — fed graphics heap in `GPU_UPLOAD`, whole geometry buffers, fewer queue stalls
+  - **#833** — AMD shader translator: branch tables, vectorized loads, native half ops
+  - **#834** — card-memory residency, zeroed upload heaps, brief RT heaps, mip ceiling
+  - **#835** — upstream CPU/GPU/audio/format backports
+- Includes the `hoist_loops` fix for the descriptor/view-heap page fault (`0x887A0006`) found while testing #833 on the RX 9070 XT.
+- **v1 release:** [larp-rx v1](https://github.com/Nevrche/larp-RX/releases/tag/v1) — a 130 MB ZIP based on the official 4.6.1 package, with the stack `larp.exe` and compiled replacement shaders.
+- Base-to-stack diff summary: [STACK-DIFF.md](https://github.com/Nevrche/larp-RX/blob/main/STACK-DIFF.md).
+
+The fork's `main` also carries later main-branch work beyond the four split PRs. It is **not** an official larp-amd release. Back up your save.
+
+## Benchmark — RX 9070 XT
+
+Tested on RX 9070 XT 16 GB, Ryzen 7 7800X3D, 32 GB, Adrenalin 32.0.32029.2010, Windows 11. Same city block loop, 2560x1440 output, FSR 4 native, XeSS frame generation 2x, 60 fps cap, `game_taa = keep`, `fg_proxy = off`, `xess_fg = 2`; warm shader cache.
+
+| | base `6b5c936` | #787 `27281da` | larp-RX stack `b75fdf3` |
+|---|---:|---:|---:|
+| mean fps | 26.11 | 31.51 | **32.15** |
+| median frame | 37.84 ms | 31.13 ms | **30.82 ms** |
+| 95th percentile | 42.85 ms | 36.43 ms | **34.89 ms** |
+| 99th percentile | 51.40 ms | 40.62 ms | **39.24 ms** |
+| longest frame | 77.2 ms | 58.8 ms | 86.5 ms |
+| 5 s windows >60 ms | 12 | 0 | 1 |
+| XeSS pictures/s | 52.4 | 63.6 | **64.2** |
+
+Vs base: **+23.1% mean fps, -18.6% median frame time**. Vs #787: about +2% fps / -1% frame time. No device removal in the tested runs.
+
+---
+
+The rest of this file is the upstream larp-amd README.
+
 # larp-amd
 
 larp is a compatibility layer that runs Xbox Series titles natively on Windows, from files you supply. **larp-amd** is a fork of it that runs well on **AMD Radeon** cards (RX 6000, RX 7000, RX 9000), and it works on NVIDIA and Intel too.
