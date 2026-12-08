@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- A GPU fault or TDR during a synchronous host submission no longer leaves the game hung with no log line in
+  release builds: that wait now runs in 1 s slices like every other GPU wait and ends the run with the
+  device-removed report. `LARP_SUBMIT_WAIT_INFINITE=1` restores the old wait.
 - Saves: a slot's newest complete version that names the slot is used; a newer version that is
   unreadable, incomplete or names another slot no longer replaces it, and older versions are kept
   until one is found (from gamingwithhomie/larp d522834 and 4a13f4b). A version that names another
