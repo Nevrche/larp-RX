@@ -454,9 +454,11 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
-            let shown = if streamline {
-                // (Streamline presents the generated frames itself: the title's rate times them.)
+            let (each, _, amd, streamline) = super::generation();
+            let shown = if streamline || amd {
+                // (Streamline and AMD's swap chain present the generated frames
+                // themselves, so our Present sees only the title's: the title's
+                // rate times them, not the presents we counted.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
                 match (self.presents.front(), self.presents.back()) {

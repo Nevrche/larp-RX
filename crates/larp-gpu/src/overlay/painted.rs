@@ -111,8 +111,9 @@ impl Recorder {
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
+            // (Through Streamline and AMD's swap chain our presents are the
+            // title's: the generated ones are their own.)
+            screen_fps: if times > 1 && (streamline || amd) {
                 title * f64::from(times)
             } else if times > 1 {
                 screen
