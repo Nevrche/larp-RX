@@ -403,7 +403,7 @@ fn give_back(chunks: Vec<Chunk>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.extend(chunks.into_iter().map(|c| (c, now)));
-        while spare.len() > SPARE_MOST && spare.front().is_some_and(|&(_, at)| at + SPARE_FRAMES <= now) {
+        while spare.len() > SPARE_MOST {
             gone.extend(spare.pop_front());
         }
     }

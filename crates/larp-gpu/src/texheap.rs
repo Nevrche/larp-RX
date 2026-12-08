@@ -161,8 +161,9 @@ pub(crate) fn texture(
         )
     };
     if let Some(before) = heaps_before {
+        let growth = heap_bytes(allocator).saturating_sub(before);
         drop(traced);
-        crate::vramtrace::counted(heap_bytes(allocator).saturating_sub(before));
+        crate::vramtrace::counted(growth);
     }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();

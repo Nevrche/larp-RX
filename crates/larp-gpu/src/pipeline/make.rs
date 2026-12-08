@@ -403,6 +403,9 @@ fn drawn_list() -> &'static HashSet<String> {
 /// made again from its blob when a dispatch asks, and the dispatch waits for
 /// it ([`Pending::lasting`]); it is listed for the next start then.
 fn keep_compute(key: &str) -> bool {
+    if !waits_for_all() {
+        return true;
+    }
     static ALL: OnceLock<bool> = OnceLock::new();
     if *ALL.get_or_init(|| std::env::var("LARP_KEEP_COMPUTE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))) {
         return true;
