@@ -2507,3 +2507,10 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+mod dualsense_port;
+
+/// Installs the ported PS5 DualSense motor rumble split curve, vehicle R2
+/// throttle notch, and PadHaptics actuator audio streaming.
+pub fn dualsense(blake3_hex: &str, base: usize) {
+    dualsense_port::install(blake3_hex, base);
+}
