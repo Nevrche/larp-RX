@@ -1926,16 +1926,23 @@ impl Module {
                                     let short = fname.strip_prefix("dx.op.").unwrap_or(fname);
                                     let is_deriv = short.starts_with("unary.")
                                         && args.first().and_then(|&a| self.int_k(a)).is_some_and(|(_, op)| (83..=86).contains(&op));
-                                    let is_dims = short.starts_with("getDimensions");
-                                    !is_deriv && (!is_dims || b == header)
+                                    // Handle creation, annotation, cbuffer loads, and dimension
+                                    // queries must not be hoisted speculatively out of a
+                                    // conditional block (`b != header`): inactive lanes at the
+                                    // preheader can hold invalid/divergent descriptor indices
+                                    // (triggering OOB heap/descriptor faults on uniform handles).
+                                    let header_only = short.starts_with("getDimensions")
+                                        || short.starts_with("createHandle")
+                                        || short.starts_with("annotateHandle")
+                                        || short.starts_with("cbufferLoad");
+                                    !is_deriv && (!header_only || b == header)
                                 }
                                 _ => true,
                             },
                             Effect::Reads => {
-                                // Host tables (t252/t253/t255) are bounds-safe SRVs
-                                // anywhere in the loop; other read-only buffer loads
-                                // are only hoisted from the loop header itself.
-                                self.fixed_read(i, false) || (every && b == header && self.fixed_read(i, true))
+                                // Only hoist read-only buffer/table loads from the loop header
+                                // so they never execute speculatively for guarded lanes.
+                                b == header && (self.fixed_read(i, false) || (every && self.fixed_read(i, true)))
                             }
                             _ => false,
                         };
@@ -2705,5 +2712,64 @@ mod tests {
                 panic!("dxil.dll rejected vectorized loads: {err}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hoist_tests {
+    use super::*;
+    use crate::emit::bitcode::{Attr, Bin, Term, pred};
+
+    #[test]
+    fn hoist_loops_does_not_speculate_heap_handles_from_conditional_blocks() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i8_ptr = m.ptr(i8t);
+        let handle_ty = m.ty(TypeDef::Struct(Some("dx.types.Handle".into()), vec![i8_ptr]));
+        let pre = m.new_block();
+        let header = m.new_block();
+        let guarded = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+
+        let f_heap_ty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        let f_heap = m.function("dx.op.createHandleFromHeap", f_heap_ty, Some(Attr::ReadNone), false);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let op_tid = m.i32(93);
+        let op_heap = m.i32(218);
+        let b_false = m.bool(false);
+        let idx = m.call(pre, tid_fn, vec![op_tid, zero]);
+        let cond = m.cmp(pre, pred::NE, idx, zero);
+        m.terminate(pre, Term::Br(header));
+
+        // Header: unconditional handle (safe to hoist) + branch into guarded block.
+        let h_header = m.call(header, f_heap, vec![op_heap, zero, b_false, b_false]);
+        m.terminate(header, Term::CondBr(cond, guarded, latch));
+
+        // Guarded block (`b != header`): handle with loop-invariant `idx` that may be
+        // invalid when `cond` is false — MUST NOT be hoisted into `pre`.
+        let h_guarded = m.call(guarded, f_heap, vec![op_heap, idx, b_false, b_false]);
+        let pure_math = m.bin(guarded, Bin::Add, idx, one);
+        m.terminate(guarded, Term::Br(latch));
+
+        m.terminate(latch, Term::CondBr(cond, header, exit));
+        m.terminate(exit, Term::Ret);
+
+        let changed = m.hoist_loops(FIXED);
+        assert!(changed);
+        let V::Inst(h_hdr_id) = h_header else { panic!() };
+        let V::Inst(h_grd_id) = h_guarded else { panic!() };
+        let V::Inst(math_id) = pure_math else { panic!() };
+        assert!(m.blocks[pre].body.contains(&h_hdr_id), "header handle should hoist to preheader");
+        assert!(m.blocks[pre].body.contains(&math_id), "pure ALU should hoist to preheader");
+        assert!(
+            !m.blocks[pre].body.contains(&h_grd_id) && m.blocks[guarded].body.contains(&h_grd_id),
+            "conditional createHandleFromHeap must NOT be hoisted speculatively out of guarded block"
+        );
     }
 }
